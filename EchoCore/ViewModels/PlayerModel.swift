@@ -1543,13 +1543,15 @@ final class PlayerModel {
         isReadable: (URL) -> Bool = { FileManager.default.isReadableFile(atPath: $0.path) },
         isUbiquitous: (URL) -> Bool = { url in
             (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) ?? false
-        }
+        },
+        startScope: (URL) -> Bool = { $0.startAccessingSecurityScopedResource() },
+        stopScope: (URL) -> Void = { $0.stopAccessingSecurityScopedResource() }
     ) throws {
         let openingURL =
             BookPreferencesService.reopenDocumentURL(for: target.url) ?? target.url
         let scopeURL = target.scopedRoot ?? openingURL
-        let startedProbe = scopeURL.startAccessingSecurityScopedResource()
-        defer { if startedProbe { scopeURL.stopAccessingSecurityScopedResource() } }
+        let startedProbe = startScope(scopeURL)
+        defer { if startedProbe { stopScope(scopeURL) } }
 
         if !isUbiquitous(openingURL) && !isReadable(openingURL) {
             if target.scopedRoot == nil && !startedProbe {

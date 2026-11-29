@@ -23,12 +23,11 @@
             audioEngine.setVolumeBoost(enabled: true, gainDB: 7.5)
             try audioEngine.replaceCurrentItem(with: audioURL, startTime: 1.25).get()
 
-            let originalEngineID = try #require(audioEngine.currentEngineIdentity)
-            var attemptedEngines: [ObjectIdentifier] = []
+            let originalGeneration = audioEngine.engineGraphGeneration
+            var attemptedEngines: [AVAudioEngine] = []
             audioEngine.engineStartHandler = { engine in
-                let id = ObjectIdentifier(engine)
-                attemptedEngines.append(id)
-                if id == originalEngineID {
+                attemptedEngines.append(engine)
+                if attemptedEngines.count == 1 {
                     throw NSError(domain: NSOSStatusErrorDomain, code: -10868)
                 }
                 try engine.start()
@@ -36,9 +35,9 @@
 
             audioEngine.playImmediately(atRate: 1.25)
 
-            let rebuiltEngineID = try #require(audioEngine.currentEngineIdentity)
-            #expect(rebuiltEngineID != originalEngineID)
-            #expect(attemptedEngines == [originalEngineID, rebuiltEngineID])
+            #expect(audioEngine.engineGraphGeneration == originalGeneration + 1)
+            #expect(attemptedEngines.count == 2)
+            #expect(attemptedEngines[0] !== attemptedEngines[1])
             #expect(audioEngine.isPlaying)
             #expect(audioEngine.isEngineRunning)
             #expect(audioEngine.isObservingConfigurationChanges)
@@ -58,15 +57,14 @@
             audioEngine.setVolumeBoost(enabled: true, gainDB: 9.0)
             try audioEngine.replaceCurrentItem(with: audioURL, startTime: 1.5).get()
 
-            let originalEngineID = try #require(audioEngine.currentEngineIdentity)
+            let originalGeneration = audioEngine.engineGraphGeneration
             audioEngine.playImmediately(atRate: 1.5)
             audioEngine.pause()
 
             // Simulate mediaserverd reset while paused.
             audioEngine.handleMediaServicesReset()
 
-            let rebuiltEngineID = try #require(audioEngine.currentEngineIdentity)
-            #expect(rebuiltEngineID != originalEngineID)
+            #expect(audioEngine.engineGraphGeneration == originalGeneration + 1)
             #expect(audioEngine.isItemLoaded)
             #expect(audioEngine.isObservingConfigurationChanges)
             #expect(abs(audioEngine.currentTime - 1.5) < 0.05)

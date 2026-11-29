@@ -141,7 +141,22 @@ import Testing
             try model.openLibraryBookOrThrow(
                 target,
                 isReadable: { _ in false },
-                isUbiquitous: { _ in false })
+                isUbiquitous: { _ in false },
+                startScope: { _ in false },
+                stopScope: { _ in })
+        }
+        #expect(model.selectedTab == .library)
+
+        // When a security scope was successfully acquired (or a root scope was
+        // supplied) and the path is absent, report `.missing` rather than
+        // `.permissionDenied`.
+        #expect(throws: LibraryBookOpenError.missing(unreadableURL)) {
+            try model.openLibraryBookOrThrow(
+                target,
+                isReadable: { _ in false },
+                isUbiquitous: { _ in false },
+                startScope: { _ in true },
+                stopScope: { _ in })
         }
         #expect(model.selectedTab == .library)
     }

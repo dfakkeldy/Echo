@@ -73,9 +73,10 @@ final class AudioEngine {
     /// The URL of the currently loaded audio file, if any.
     var audioFileURL: URL? { audioFile?.url }
 
-    /// Identity of the current underlying AVAudioEngine instance, exposed for
-    /// recovery tests verifying that an orphaned or wedged graph is replaced.
-    var currentEngineIdentity: ObjectIdentifier? { engine.map(ObjectIdentifier.init) }
+    /// Monotonic counter incremented each time `configureEngineGraph()` builds
+    /// a fresh `AVAudioEngine` instance. Unlike `ObjectIdentifier`, this cannot
+    /// collide if the allocator reuses the deallocated engine's address.
+    @ObservationIgnored private(set) var engineGraphGeneration: Int = 0
 
     /// Current gain applied to `eqNode`, exposed for recovery tests verifying
     /// volume boost / watch gain survives an engine graph rebuild.
@@ -141,6 +142,7 @@ final class AudioEngine {
         precondition(playerNode.engine === engine, "Player node must belong to the supplied engine")
         self.ownsEngineGraph = false
         self.engine = engine
+        self.engineGraphGeneration += 1
         self.playerNode = playerNode
         setupConfigurationChangeObserver(for: engine)
     }
@@ -232,6 +234,7 @@ final class AudioEngine {
         engine.prepare()
 
         self.engine = engine
+        self.engineGraphGeneration += 1
         self.playerNode = playerNode
         self.eqNode = eqNode
         self.timePitchNode = timePitchNode

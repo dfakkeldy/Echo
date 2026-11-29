@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/dfakkeldy/onnxruntime-swift-package-manager",
       "state" : {
-        "revision" : "b7fb7f7dea8a2469e6335d95a61b8f36d0dc83b2",
-        "version" : "1.24.2"
+        "revision" : "0dbf5587f7119a7d75e38b39ea8ccd6d7069948e",
+        "version" : "1.24.3"
       }
     },
     {
