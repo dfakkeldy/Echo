@@ -4,6 +4,14 @@ All notable changes to Echo: Audiobook Study Player.
 
 ## [Unreleased]
 
+- Standalone audio files picked outside a library folder now stay playable
+  from Library after you switch books or relaunch. Older books that still
+  cannot be opened show a permission alert asking you to pick the file or
+  its folder again, instead of a Play button that does nothing.
+- Playback recovers when it was stuck after pausing and changing audio
+  output, or after iOS resets audio. Play resumes with EQ, volume boost,
+  speed, and position intact.
+
 - Phonon 31M narration now uses Gradium's `ptts` 0.7.1 runtime and re-exported
   Core ML bundle. That bundle fixes long sentences ending early. Echo now pins
   its own sampling seed instead of relying on the upstream default, so the same
