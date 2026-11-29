@@ -15,14 +15,18 @@ struct SchemaV38GeneratedChapterKeyTests {
         try migrator.migrate(queue)
 
         try queue.write { database in
-            var audiobook = AudiobookRecord(
-                id: "book-v37",
-                title: "Existing book",
-                author: "Reader",
-                duration: 42,
-                fileCount: 1,
-                addedAt: "2026-07-28T00:00:00Z")
-            try audiobook.insert(database)
+            // Seed the V37 audiobook row with explicit V37 columns so later
+            // schema migrations adding columns to AudiobookRecord (e.g. v45)
+            // don't fail against a V37-only table.
+            let audiobookID = "book-v37"
+            try database.execute(
+                sql: """
+                    INSERT INTO audiobook (id, title, author, duration, file_count, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                arguments: [
+                    audiobookID, "Existing book", "Reader", 42.0, 1, "2026-07-28T00:00:00Z",
+                ])
             try database.execute(
                 sql: """
                     INSERT INTO epub_block (
@@ -33,7 +37,7 @@ struct SchemaV38GeneratedChapterKeyTests {
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 arguments: [
-                    "epub-book-v37-s0-b0", audiobook.id, "chapter.xhtml", 0, 0,
+                    "epub-book-v37-s0-b0", audiobookID, "chapter.xhtml", 0, 0,
                     0, EPubBlockRecord.Kind.paragraph.rawValue, "Existing text",
                     "<p>Existing text</p>", "#123456", "#654321", 3, true, "reader",
                     false, 2, "Existing narration", "2026-07-28T00:00:00Z",
