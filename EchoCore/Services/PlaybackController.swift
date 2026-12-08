@@ -400,6 +400,8 @@ final class PlaybackController {
     }
 
     func stop() {
+        state.absProgressTrust.beginLoad()
+        state.absRestoreComplete = false
         clearNarrationQueueWait()
         state.isPlaying = false
         state.playbackError = nil
@@ -542,12 +544,7 @@ final class PlaybackController {
         guard !state.tracks.isEmpty else { return }
         let elapsed = audioEngine.currentTime
         if elapsed.isFinite, elapsed > 5 {
-            state.isManualSeeking = true
-            audioEngine.seek(to: 0) { [weak self] _ in
-                self?.state.isManualSeeking = false
-                self?.coordinator_seekCompleted?(false)
-            }
-            coordinator_refreshProgress?()
+            seek(toSeconds: 0)
             return
         }
 
@@ -559,11 +556,7 @@ final class PlaybackController {
                 "coordinator_loadTrack must be wired — track navigation required")
             coordinator_loadTrack?(newIndex, true)
         } else {
-            state.isManualSeeking = true
-            audioEngine.seek(to: 0) { [weak self] _ in
-                self?.state.isManualSeeking = false
-                self?.coordinator_seekCompleted?(false)
-            }
+            seek(toSeconds: 0)
         }
     }
 
@@ -715,8 +708,9 @@ final class PlaybackController {
         cancelNarrationQueueWaitForUserNavigation()
         let targetSeconds = section.startSeconds + 0.05
         state.isManualSeeking = true
-        audioEngine.seek(to: targetSeconds) { [weak self] _ in
+        audioEngine.seek(to: targetSeconds) { [weak self] succeeded in
             guard let self else { return }
+            if succeeded { self.acceptUserPlaybackPosition() }
             self.state.isManualSeeking = false
             self.coordinator_seekCompleted?(false)
             self.coordinator_refreshProgress?()
@@ -734,8 +728,9 @@ final class PlaybackController {
         let targetSeconds = c.startSeconds + 0.05
 
         state.isManualSeeking = true
-        audioEngine.seek(to: targetSeconds) { [weak self] _ in
+        audioEngine.seek(to: targetSeconds) { [weak self] succeeded in
             guard let self else { return }
+            if succeeded { self.acceptUserPlaybackPosition() }
             self.state.isManualSeeking = false
             self.coordinator_seekCompleted?(false)
             self.coordinator_refreshProgress?()
@@ -773,8 +768,9 @@ final class PlaybackController {
         if agg.bookIndex == state.currentIndex {
             // Same book — seek in place.
             state.isManualSeeking = true
-            audioEngine.seek(to: intraBookTime) { [weak self] _ in
+            audioEngine.seek(to: intraBookTime) { [weak self] succeeded in
                 guard let self else { return }
+                if succeeded { self.acceptUserPlaybackPosition() }
                 self.state.isManualSeeking = false
                 self.coordinator_seekCompleted?(false)
                 self.coordinator_refreshProgress?()
@@ -889,7 +885,8 @@ final class PlaybackController {
         }
 
         state.isManualSeeking = true
-        audioEngine.seek(to: target) { [weak self] _ in
+        audioEngine.seek(to: target) { [weak self] succeeded in
+            if succeeded { self?.acceptUserPlaybackPosition() }
             self?.state.isManualSeeking = false
             self?.coordinator_seekCompleted?(false)
         }
@@ -920,7 +917,8 @@ final class PlaybackController {
         let target = Self.forwardSkipTarget(
             current: current, amount: durationAmount, duration: state.durationSeconds)
         state.isManualSeeking = true
-        audioEngine.seek(to: target) { [weak self] _ in
+        audioEngine.seek(to: target) { [weak self] succeeded in
+            if succeeded { self?.acceptUserPlaybackPosition() }
             self?.state.isManualSeeking = false
             self?.coordinator_seekCompleted?(false)
         }
@@ -928,12 +926,21 @@ final class PlaybackController {
         return false
     }
 
-    func seek(toSeconds targetSeconds: Double) {
-        guard audioEngine.isItemLoaded else { return }
-        cancelNarrationQueueWaitForUserNavigation()
+    func seek(
+        toSeconds targetSeconds: Double, chosenByUser: Bool = true, completion: (() -> Void)? = nil
+    ) {
+        guard audioEngine.isItemLoaded, targetSeconds.isFinite else { return }
+        if chosenByUser { cancelNarrationQueueWaitForUserNavigation() }
         state.isManualSeeking = true
-        audioEngine.seek(to: targetSeconds) { [weak self] _ in
+        audioEngine.seek(to: targetSeconds) { [weak self] succeeded in
             guard let self else { return }
+            if succeeded {
+                if chosenByUser {
+                    self.acceptUserPlaybackPosition()
+                } else {
+                    self.state.absProgressTrust.acceptPosition()
+                }
+            }
             self.state.isManualSeeking = false
             self.coordinator_seekCompleted?(false)
             self.coordinator_refreshProgress?()
@@ -942,7 +949,14 @@ final class PlaybackController {
                 self.audioEngine.playImmediately(atRate: self.speed)
                 self.applySpeedToCurrentItem()
             }
+            completion?()
         }
+    }
+
+    func acceptUserPlaybackPosition() {
+        state.pendingBookTimeSeek = nil
+        state.pendingBookTimeSeekSuppressesProgressPush = false
+        state.absProgressTrust.choosePosition()
     }
 
     func seek(toFraction fraction: Double) {

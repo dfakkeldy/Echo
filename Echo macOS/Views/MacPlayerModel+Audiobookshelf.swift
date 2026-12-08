@@ -63,6 +63,7 @@ extension MacPlayerModel {
     /// Call on every book load.
     func refreshABSSyncIdentity() {
         absLastPushAt = nil
+        absSyncBookServerID = nil
         guard let db = dbService,
             let id = audiobookID,
             let record = try? AudiobookDAO(db: db.writer).get(id)
@@ -71,6 +72,17 @@ extension MacPlayerModel {
             return
         }
         absSyncRemoteItemID = record.sourceType == "audiobookshelf" ? record.remoteItemID : nil
+        absSyncBookServerID = record.serverID
+    }
+
+    private var absProgressLoadIdentity: ABSProgressLoadIdentity? {
+        guard let bookID = audiobookID,
+            let itemID = absSyncRemoteItemID, let serverID = absSyncBookServerID,
+            absServiceServerID == serverID, (try? absServerDAO?.current())?.id == serverID
+        else { return nil }
+        return ABSProgressLoadIdentity(
+            bookID: bookID, serverID: serverID, itemID: itemID,
+            generation: absProgressTrust.generation)
     }
 
     /// Throttled push of the current playback position to ABS. No-op for
@@ -79,7 +91,10 @@ extension MacPlayerModel {
     /// only — are pushed directly; this is the same single-track limitation
     /// Mac's local resume already has.
     func maybePushABSProgress(force: Bool = false) {
-        guard let itemID = absSyncRemoteItemID, let service = makeAudiobookshelfService() else {
+        guard absSyncRemoteItemID != nil, let current = trustedABSPosition,
+            let service = makeAudiobookshelfService(),
+            let identity = absProgressLoadIdentity
+        else {
             return
         }
         let now = Date().timeIntervalSince1970
@@ -89,12 +104,15 @@ extension MacPlayerModel {
                     now: now, lastPushAt: absLastPushAt, minInterval: 20, isPlaying: isPlaying)
         else { return }
         absLastPushAt = now
-        let current = currentTime
         let total = duration
         let finished = ABSProgressSync.isFinished(currentTime: current, duration: total)
-        Task {
+        Task { [weak self] in
+            guard let self, self.absService === service,
+                (try? self.absServerDAO?.current())?.id == identity.serverID
+            else { return }
             try? await service.patchProgress(
-                itemID: itemID, currentTime: current, duration: total, isFinished: finished)
+                itemID: identity.itemID, currentTime: current, duration: total, isFinished: finished
+            )
         }
     }
 
@@ -102,7 +120,9 @@ extension MacPlayerModel {
     /// re-seeks or pushes local. Runs async after the normal local restore;
     /// never blocks playback.
     func reconcileABSProgressOnLoad() {
-        guard let itemID = absSyncRemoteItemID, let service = makeAudiobookshelfService() else {
+        guard absSyncRemoteItemID != nil, let service = makeAudiobookshelfService(),
+            let identity = absProgressLoadIdentity
+        else {
             return
         }
         // `MacPlaybackResumeState` is a SINGLE global resume slot for the whole app, not
@@ -115,20 +135,32 @@ extension MacPlayerModel {
         // reconciler there's no local stamp, so it trusts remote (its documented default).
         let slot = MacPlaybackResumeState.load(from: AppGroupDefaults.shared)
         let localUpdatedAt: Double? =
-            (slot?.audiobookID == audiobookID)
+            (trustedABSPosition != nil && slot?.audiobookID == audiobookID)
             ? slot.map { $0.updatedAt.timeIntervalSince1970 * 1000 } : nil
         Task { [weak self] in
-            guard let remote = try? await service.getProgress(itemID: itemID) else { return }
-            guard let self else { return }
-            let decision = ABSProgressReconciler.decide(
-                localTime: self.currentTime,
-                localUpdatedAt: localUpdatedAt,
-                remoteTime: remote.currentTime,
-                remoteUpdatedAt: remote.lastUpdate.map(Double.init))
+            let remote: ABSMediaProgressResponse?
+            do {
+                remote = try await service.getProgress(itemID: identity.itemID)
+            } catch {
+                return
+            }
+            guard let self, self.absService === service
+            else { return }
+            let current = self.absProgressLoadIdentity
+            if current == identity, remote == nil, slot?.audiobookID != identity.bookID {
+                self.absProgressTrust.confirmNoCheckpoint()
+            }
+            let localPosition = self.trustedABSPosition
+            let decision = ABSProgressReconciler.decideForLoad(
+                requested: identity, current: current,
+                localTime: localPosition ?? self.currentTime, localUpdatedAt: localUpdatedAt,
+                localPositionTrusted: localPosition != nil,
+                remoteTime: remote?.currentTime,
+                remoteUpdatedAt: remote?.lastUpdate.map(Double.init))
             switch decision {
             case .seekLocalTo(let target):
                 guard target >= 0 else { return }
-                self.seek(to: target)
+                self.seek(to: target, source: .remote)
             case .pushLocal:
                 self.maybePushABSProgress(force: true)
             case .noop:

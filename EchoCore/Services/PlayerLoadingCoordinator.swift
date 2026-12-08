@@ -54,6 +54,11 @@ final class PlayerLoadingCoordinator {
     /// stale state bleeding across track boundaries.
     @ObservationIgnored var onResetBookmarkCheckSecond: (() -> Void)?
     @ObservationIgnored var onConfigureContinuousAlignment: (() -> Void)?
+    @ObservationIgnored var onPendingLocalRestoreFinished: (() -> Void)?
+    @ObservationIgnored var canApplyPendingBookTimeSeek: (() -> Bool)?
+    @ObservationIgnored var onTrackConfigured: (() -> Void)?
+    @ObservationIgnored var savesTrackSelectionSeparately: (() -> Bool)?
+    @ObservationIgnored var canSavePlaybackProgress: (() -> Bool)?
     @ObservationIgnored var onSavedPlaybackProgress: (() -> Void)?
     @ObservationIgnored var onPlaybackQueueMutation: (() -> Void)?
 
@@ -82,7 +87,8 @@ final class PlayerLoadingCoordinator {
         // last-known-good position is persisted under the correct folder key.
         if let oldBookURL = state.activeBookURL,
             state.tracks.indices.contains(state.currentIndex),
-            let audioEngine
+            let audioEngine, audioEngine.isItemLoaded,
+            canSavePlaybackProgress?() != false
         {
             let oldTrackId = state.tracks[state.currentIndex].id
             let oldTime = state.bookTime(forCurrentTrackOffset: audioEngine.currentTime)
@@ -277,6 +283,8 @@ final class PlayerLoadingCoordinator {
     /// selection reaches track preparation. Without this, a single M4B can
     /// temporarily inherit the prior folder's multi-volume duration and ticks.
     private func clearBookAggregationState(_ state: PlaybackState) {
+        state.absProgressTrust.beginLoad()
+        state.absRestoreComplete = false
         state.m4bBooks = []
         state.aggregatedChapters = []
         state.totalBookDuration = 0
@@ -631,16 +639,20 @@ final class PlayerLoadingCoordinator {
             let resolved = state.bookTimeIndex.resolve(bookTime: pending)
         else { return }
 
+        guard canApplyPendingBookTimeSeek?() != false else { return }
+
         if resolved.trackID != state.tracks[state.currentIndex].id {
             prepareToPlay(index: resolved.trackIndex, autoplay: state.isPlaying)
             return
         }
 
         guard let audioEngine, audioEngine.isItemLoaded else { return }
+        let wasRemote = state.pendingBookTimeSeekSuppressesProgressPush
         state.pendingBookTimeSeek = nil
         state.pendingBookTimeSeekSuppressesProgressPush = false
         state.isManualSeeking = true
-        audioEngine.seek(to: resolved.offset) { [weak self] _ in
+        audioEngine.seek(to: resolved.offset) { [weak self] succeeded in
+            if succeeded { state.absProgressTrust.acceptPosition() }
             state.isManualSeeking = false
             self?.chapterLoadingCoordinator?.updateCurrentChapterFromPlayerTime()
             self?.progressPresenter?.updateElapsedTime()
@@ -649,6 +661,7 @@ final class PlayerLoadingCoordinator {
                 self?.audioEngine?.playImmediately(atRate: self?.playbackController?.speed ?? 1.0)
                 self?.playbackController?.applySpeedToCurrentItem()
             }
+            if !wasRemote { self?.onPendingLocalRestoreFinished?() }
         }
     }
 
@@ -747,6 +760,13 @@ final class PlayerLoadingCoordinator {
 
         saveProgressBeforeTrackChange(
             state: state, persistence: persistence, audioEngine: audioEngine)
+        let movesFromTrustedTrack =
+            state.currentIndex != index && state.absRestoreComplete
+            && state.pendingBookTimeSeek == nil && canSavePlaybackProgress?() == true
+        state.absProgressTrust.beginLoad()
+        state.absRestoreComplete = false
+        if movesFromTrustedTrack { state.absProgressTrust.acceptPosition() }
+        onTrackConfigured?()
         configureTrackState(
             state: state, index: index, persistence: persistence,
             playbackController: playbackController, audioEngine: audioEngine)
@@ -793,7 +813,8 @@ final class PlayerLoadingCoordinator {
         // be skipped (its guard requires progress.time > 0).
         guard let bookURL = state.activeBookURL,
             state.tracks.indices.contains(state.currentIndex),
-            audioEngine.isItemLoaded
+            audioEngine.isItemLoaded,
+            canSavePlaybackProgress?() != false
         else { return }
         let time = state.bookTime(forCurrentTrackOffset: audioEngine.currentTime)
         guard time > 0 else { return }
@@ -811,7 +832,7 @@ final class PlayerLoadingCoordinator {
         state.currentTitle = state.tracks[index].title
         state.currentSubtitle = ""
 
-        if let bookURL = state.activeBookURL {
+        if let bookURL = state.activeBookURL, savesTrackSelectionSeparately?() != false {
             persistence.saveLastTrack(
                 for: bookURL.absoluteString, trackId: state.tracks[index].id,
                 folderURL: state.persistenceFolderURL
@@ -942,8 +963,9 @@ final class PlayerLoadingCoordinator {
                         // over audible playback. A genuinely paused user
                         // (engine never auto-resumed) stays paused, as today.
                         let wasAudiblyPlaying = audioEngine.isPlaying
-                        audioEngine.seek(to: intraBookTime) { [weak self] _ in
+                        audioEngine.seek(to: intraBookTime) { [weak self] succeeded in
                             guard let self else { return }
+                            if succeeded { playbackController.acceptUserPlaybackPosition() }
                             if wasAudiblyPlaying {
                                 state.isPlaying = true
                             }

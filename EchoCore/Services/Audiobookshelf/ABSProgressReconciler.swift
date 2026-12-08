@@ -10,14 +10,31 @@ enum ABSProgressDecision: Equatable {
 }
 
 enum ABSProgressReconciler {
+    static func decideForLoad(
+        requested: ABSProgressLoadIdentity, current: ABSProgressLoadIdentity?,
+        localTime: Double, localUpdatedAt: Double?, localPositionTrusted: Bool,
+        remoteTime: Double?, remoteUpdatedAt: Double?
+    ) -> ABSProgressDecision {
+        guard requested == current else { return .noop }
+        return decide(
+            localTime: localTime, localUpdatedAt: localUpdatedAt,
+            remoteTime: remoteTime, remoteUpdatedAt: remoteUpdatedAt,
+            localPositionTrusted: localPositionTrusted)
+    }
+
     static func decide(
         localTime: Double,
         localUpdatedAt: Double?,
         remoteTime: Double?,
         remoteUpdatedAt: Double?,
-        thresholdSeconds: Double = 5
+        thresholdSeconds: Double = 5,
+        localPositionTrusted: Bool = true
     ) -> ABSProgressDecision {
-        guard let remoteTime, let remoteUpdatedAt else { return .pushLocal }  // no remote → push
+        if !localPositionTrusted {
+            guard let remoteTime, remoteTime.isFinite, remoteTime >= 0 else { return .noop }
+            return .seekLocalTo(remoteTime)
+        }
+        guard let remoteTime, let remoteUpdatedAt else { return .pushLocal }
         guard let localUpdatedAt else {  // no local stamp → trust remote
             return abs(remoteTime - localTime) > thresholdSeconds ? .seekLocalTo(remoteTime) : .noop
         }

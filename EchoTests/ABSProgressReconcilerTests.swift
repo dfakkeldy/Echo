@@ -1,9 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
 import Testing
 
 @testable import Echo
 
 @Suite struct ABSProgressReconcilerTests {
+    @Test func incompleteRestoreHasNoLocalPositionToPush() {
+        #expect(
+            ABSProgressReconciler.decide(
+                localTime: 0, localUpdatedAt: 2000, remoteTime: nil, remoteUpdatedAt: nil,
+                localPositionTrusted: false) == .noop)
+        #expect(
+            ABSProgressReconciler.decide(
+                localTime: 0, localUpdatedAt: 2000, remoteTime: 3, remoteUpdatedAt: 1000,
+                localPositionTrusted: false) == .seekLocalTo(3))
+    }
+
+    @Test func staleResponsesCanNeitherSeekNorPush() {
+        let generation = UUID()
+        let request = ABSProgressLoadIdentity(
+            bookID: "A", serverID: "S1", itemID: "remote-A", generation: generation)
+        let bookChanged = ABSProgressLoadIdentity(
+            bookID: "B", serverID: "S1", itemID: "remote-A", generation: generation)
+        let serverChanged = ABSProgressLoadIdentity(
+            bookID: "A", serverID: "S2", itemID: "remote-A", generation: generation)
+        let sameBookReloaded = ABSProgressLoadIdentity(
+            bookID: "A", serverID: "S1", itemID: "remote-A", generation: UUID())
+
+        for remoteStamp: Double in [1000, 3000] {
+            func outcome(current: ABSProgressLoadIdentity?) -> ABSProgressDecision {
+                ABSProgressReconciler.decideForLoad(
+                    requested: request, current: current,
+                    localTime: 20, localUpdatedAt: 2000, localPositionTrusted: true,
+                    remoteTime: 100, remoteUpdatedAt: remoteStamp)
+            }
+            #expect(
+                outcome(current: request) == (remoteStamp == 1000 ? .pushLocal : .seekLocalTo(100)))
+            for current in [bookChanged, serverChanged, sameBookReloaded, nil] {
+                #expect(outcome(current: current) == .noop)
+            }
+        }
+    }
+
     @Test func noRemotePushesLocal() {
         #expect(
             ABSProgressReconciler.decide(

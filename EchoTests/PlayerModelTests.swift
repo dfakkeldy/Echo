@@ -29,6 +29,39 @@ struct PlayerModelTests {
         #expect(model.currentPlaybackTime == 0)
     }
 
+    @Test func absIncompleteRestoreBlocksSavingUntilUserRestarts() async throws {
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 3)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let book = audioURL.appendingPathExtension("book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.absSyncRemoteItemID = "remote-item"
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL).get()
+
+        #expect(!model.canSaveABSCheckpoint)
+        model.pause()
+        model.persistCurrentState()
+        #expect(model.persistence.getBookProgress(for: book.absoluteString) == nil)
+
+        model.state.absRestoreComplete = true
+        model.playbackController.skipBackward30()
+        #expect(model.currentPlaybackTime == 0)
+        #expect(model.canSaveABSCheckpoint)
+
+        let nextBook = audioURL.appendingPathExtension("next-book")
+        try FileManager.default.createDirectory(at: nextBook, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: nextBook) }
+        model.state.absProgressTrust.beginLoad()
+        model.state.absRestoreComplete = false
+        model.loadFolder(nextBook, autoplay: false, persistBookmark: false)
+        #expect(model.persistence.getBookProgress(for: book.absoluteString) == nil)
+    }
+
     @Test("Selecting one MP3 from a folder resolves the whole sibling playlist")
     func selectedMP3ExpandsToSiblingPlaylist() throws {
         let folder = FileManager.default.temporaryDirectory
