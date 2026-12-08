@@ -165,6 +165,8 @@ final class PlaybackState {
     var aggregatedChapters: [AggregatedChapter] = []
     var totalBookDuration: TimeInterval = 0
     var bookTimeIndex: PlaybackBookTimeIndex = .empty
+    var absProgressTrust = ABSProgressTrust()
+    var absRestoreComplete = false
     var pendingBookTimeSeek: TimeInterval? = nil
     var pendingBookTimeSeekSuppressesProgressPush: Bool = false
 
@@ -254,6 +256,12 @@ final class PlaybackState {
 
     var hasWholeBookProgress: Bool {
         bookTimeIndex.tracks.count >= 2 && effectiveBookDuration > 0
+    }
+
+    /// ABS uses a book-wide position and duration. A partial index may omit
+    /// any track whose duration could not be read.
+    var hasCompleteABSBookTimeline: Bool {
+        !tracks.isEmpty && (tracks.count == 1 || bookTimeIndex.tracks.count == tracks.count)
     }
 
     func trackOffset(forBookTime bookTime: TimeInterval, trackID: String) -> TimeInterval? {

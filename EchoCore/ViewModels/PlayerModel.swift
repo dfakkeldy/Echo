@@ -80,6 +80,7 @@ final class PlayerModel {
     @ObservationIgnored var absServiceServerID: String?
     /// Remote item ID of the currently loaded ABS book. nil = not ABS-sourced.
     /// Cached so the hot save path is a cheap nil-check, not a DB hit every tick.
+    @ObservationIgnored var absSyncBookServerID: String?
     @ObservationIgnored var absSyncRemoteItemID: String? = nil
     /// Epoch-seconds timestamp of the last successful ABS progress push.
     @ObservationIgnored var absLastPushAt: TimeInterval? = nil
@@ -1059,63 +1060,61 @@ final class PlayerModel {
         chapterLoadingCoordinator.onComputeWordClouds = { [weak self] in self?.computeWordClouds() }
         chapterLoadingCoordinator.onDurationLoaded = { [weak self] seconds in
             guard let self else { return }
+            self.state.absRestoreComplete = true
             if self.deepLinkHandler.pendingSeekTime != nil {
-                Task { @MainActor in
-                    if let action = self.deepLinkHandler.applyPendingSeekIfPossible(
-                        isItemLoaded: self.audioEngine.isItemLoaded),
-                        case .seek(let time) = action
-                    {
-                        self.seek(toSeconds: time)
+                if let action = self.deepLinkHandler.applyPendingSeekIfPossible(
+                    isItemLoaded: self.audioEngine.isItemLoaded), case .seek(let time) = action
+                {
+                    self.seek(toSeconds: time)
+                }
+            } else if let pending = self.state.pendingBookTimeSeek {
+                if self.state.tracks.indices.contains(self.currentIndex),
+                    let offset = self.state.trackOffset(
+                        forBookTime: pending, trackID: self.state.tracks[self.currentIndex].id),
+                    offset < seconds
+                {
+                    guard self.canApplyPendingABSBookTimeSeek else { return }
+                    let wasRemote = self.state.pendingBookTimeSeekSuppressesProgressPush
+                    self.state.pendingBookTimeSeek = nil
+                    self.state.pendingBookTimeSeekSuppressesProgressPush = false
+                    self.playbackController.seek(toSeconds: offset, chosenByUser: false) {
+                        [weak self] in
+                        if !wasRemote { self?.reconcileABSProgressOnLoad() }
                     }
                 }
-            } else if let pendingBookTime = self.state.pendingBookTimeSeek,
-                self.state.tracks.indices.contains(self.currentIndex),
-                let offset = self.state.trackOffset(
-                    forBookTime: pendingBookTime,
-                    trackID: self.state.tracks[self.currentIndex].id),
-                offset <= seconds
-            {
-                self.state.pendingBookTimeSeek = nil
-                self.state.pendingBookTimeSeekSuppressesProgressPush = false
-                Task { @MainActor in self.seek(toSeconds: offset) }
-            } else if let bookURL = self.bookIdentityURL,
+                return
+            } else if self.absSyncRemoteItemID == nil || !self.state.absProgressTrust.isTrusted,
+                let bookURL = self.bookIdentityURL,
                 let progress = self.persistence.getBookProgress(
                     for: bookURL.absoluteString, folderURL: self.persistenceFolderURL),
                 self.state.tracks.indices.contains(self.currentIndex),
                 progress.trackId == self.state.tracks[self.currentIndex].id,
-                progress.time > 0
+                progress.time.isFinite, progress.time >= 0,
+                self.absSyncRemoteItemID == nil || progress.time > 0
+                    || self.persistenceFolderURL.flatMap({
+                        PlaylistManifestService.read(from: $0)?.playbackState.updatedAt
+                    }) != nil
             {
                 let currentTrackID = self.state.tracks[self.currentIndex].id
                 let savedTime =
                     self.state.trackOffset(forBookTime: progress.time, trackID: currentTrackID)
                     ?? max(0, progress.time - self.state.currentTrackStartOffset)
-                if self.state.tracks.count > 1, self.state.bookTimeIndex.totalDuration == 0,
-                    savedTime >= seconds
+                if (self.absSyncRemoteItemID != nil && !self.state.hasCompleteABSBookTimeline)
+                    || (self.state.tracks.count > 1 && self.state.bookTimeIndex.totalDuration == 0
+                        && savedTime >= seconds)
                 {
                     self.state.pendingBookTimeSeek = progress.time
                     self.state.pendingBookTimeSeekSuppressesProgressPush = false
                     return
-                }
-                if savedTime < seconds {
-                    Task { @MainActor in
-                        self.state.isManualSeeking = true
-                        self.audioEngine.seek(to: savedTime) { [weak self] _ in
-                            self?.state.isManualSeeking = false
-                            self?.chapterLoadingCoordinator.updateCurrentChapterFromPlayerTime()
-                            self?.progressPresenter.updateElapsedTime()
-                            self?.progressPresenter.updateProgress()
-                            if let self, self.isPlaying {
-                                self.audioEngine.playImmediately(atRate: self.speed)
-                                self.playbackController.applySpeedToCurrentItem()
-                            }
-                        }
+                } else if savedTime < seconds {
+                    self.playbackController.seek(toSeconds: savedTime, chosenByUser: false) {
+                        [weak self] in
+                        self?.reconcileABSProgressOnLoad()
                     }
+                    return
                 }
             }
 
-            // ABS two-way progress sync: refresh identity + reconcile remote progress on
-            // every book load (both no-op when the loaded book is not Audiobookshelf-sourced).
-            self.refreshABSSyncIdentity()
             self.reconcileABSProgressOnLoad()
         }
 
@@ -1159,6 +1158,22 @@ final class PlayerModel {
         }
         playerLoadingCoordinator.onConfigureContinuousAlignment = { [weak self] in
             self?.configureContinuousAlignment()
+        }
+        playerLoadingCoordinator.onPendingLocalRestoreFinished = { [weak self] in
+            self?.reconcileABSProgressOnLoad()
+        }
+        playerLoadingCoordinator.canApplyPendingBookTimeSeek = { [weak self] in
+            self?.canApplyPendingABSBookTimeSeek != false
+        }
+        playerLoadingCoordinator.onTrackConfigured = { [weak self] in
+            self?.refreshABSSyncIdentity()
+        }
+        // An ABS checkpoint must write the track and position together.
+        playerLoadingCoordinator.savesTrackSelectionSeparately = { [weak self] in
+            self?.absSyncRemoteItemID == nil
+        }
+        playerLoadingCoordinator.canSavePlaybackProgress = { [weak self] in
+            self?.canSaveABSCheckpoint != false
         }
         playerLoadingCoordinator.onSavedPlaybackProgress = { [weak self] in
             guard self?.state.pendingBookTimeSeekSuppressesProgressPush != true else {
@@ -1246,7 +1261,7 @@ final class PlayerModel {
             self?.endBackgroundTask()
         }
         playbackController.coordinator_saveProgress = { [weak self] folder, trackId, time in
-            guard let self else { return }
+            guard let self, self.canSaveABSCheckpoint else { return }
             let checkpoint = Signposts.begin(Signposts.player, "ResumeCheckpoint")
             let bookTime = self.state.bookTime(forCurrentTrackOffset: time)
             self.persistence.saveBookProgress(
@@ -1426,7 +1441,7 @@ final class PlayerModel {
     /// Persists the current playback progress and pause timestamp.
     /// Called when the app enters the background to prevent data loss.
     func persistCurrentState() {
-        if audioEngine.isItemLoaded,
+        if audioEngine.isItemLoaded, canSaveABSCheckpoint,
             let bookURL = state.activeBookURL,
             state.tracks.indices.contains(state.currentIndex)
         {

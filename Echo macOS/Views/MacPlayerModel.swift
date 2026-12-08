@@ -273,6 +273,9 @@ final class MacPlayerModel {
     // MARK: - Audiobookshelf two-way sync (see MacPlayerModel+Audiobookshelf.swift)
     @ObservationIgnored var absService: AudiobookshelfService?
     @ObservationIgnored var absServiceServerID: String?
+    @ObservationIgnored var absProgressTrust = ABSProgressTrust()
+    @ObservationIgnored var absRestorePending = false
+    @ObservationIgnored var absSyncBookServerID: String?
     @ObservationIgnored var absSyncRemoteItemID: String?
     @ObservationIgnored var absLastPushAt: TimeInterval?
 
@@ -395,7 +398,7 @@ final class MacPlayerModel {
             stopLibraryRootScope()
         }
         // Stop any current playback before swapping files.
-        stop()
+        if player != nil { stop() }
 
         currentURL = url
         let baseTitle = url.deletingPathExtension().lastPathComponent
@@ -422,6 +425,7 @@ final class MacPlayerModel {
         }
 
         let item = AVPlayerItem(url: url)
+        let itemID = ObjectIdentifier(item)
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = false
         self.player = player
@@ -432,13 +436,16 @@ final class MacPlayerModel {
         // Time observer for UI progress.
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
-            [weak self] time in
+            [weak self] _ in
             guard let self = self else { return }
             let tick = Signposts.begin(Signposts.player, "Player.Tick")
             Task { @MainActor [weak self] in
                 defer { tick.end() }
-                guard let self = self else { return }
-                self.currentTime = time.seconds.isFinite ? time.seconds : 0
+                guard let self, let player = self.player,
+                    player.currentItem.map(ObjectIdentifier.init) == itemID
+                else { return }
+                let seconds = player.currentTime().seconds
+                self.currentTime = seconds.isFinite ? seconds : 0
                 if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
                     self.duration = dur
                 }
@@ -459,7 +466,9 @@ final class MacPlayerModel {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self, self.player?.currentItem.map(ObjectIdentifier.init) == itemID else {
+                    return
+                }
                 self.isPlaying = false
                 self.currentTime = self.duration
                 // Republish Now Playing (rate 0, playbackState .paused): the
@@ -479,7 +488,6 @@ final class MacPlayerModel {
         loadChapters(for: url)
         loadCoverArt(for: url)
         restoreResumePositionIfNeeded()
-        reconcileABSProgressOnLoad()
     }
 
     /// Asynchronously parses M4B chapter markers for `url` and installs them.
@@ -565,6 +573,7 @@ final class MacPlayerModel {
 
         guard !audioFiles.isEmpty else { return }
 
+        stop()
         self.folderURL = folderURL
         tracks = audioFiles
         persistFolderAudiobookToSQL(folderURL: folderURL, audioFiles: audioFiles)
@@ -583,6 +592,7 @@ final class MacPlayerModel {
             stopLibraryRootScope()
         }
         let audioFiles = [fileURL]
+        stop()
         folderURL = fileURL
         tracks = audioFiles
         persistFolderAudiobookToSQL(folderURL: fileURL, audioFiles: audioFiles)
@@ -909,6 +919,7 @@ final class MacPlayerModel {
         // Restore the book's id as `folderURL` so the computed `audiobookID`
         // (and any bookmark / marked-passage writes that key off it) stay correct.
         // Set before `open(url:)`, which only fills these when still nil/empty.
+        stop()
         folderURL = URL(string: audiobookID)
         tracks = urls
         currentTrackIndex =
@@ -988,6 +999,7 @@ final class MacPlayerModel {
         guard hasMultipleTracks else { return }
         let nextIndex = currentTrackIndex + 1
         guard nextIndex < tracks.count else { return }
+        stop()
         currentTrackIndex = nextIndex
         open(url: tracks[nextIndex])
     }
@@ -996,6 +1008,7 @@ final class MacPlayerModel {
         guard hasMultipleTracks else { return }
         let prevIndex = currentTrackIndex - 1
         guard prevIndex >= 0 else { return }
+        stop()
         currentTrackIndex = prevIndex
         open(url: tracks[prevIndex])
     }
@@ -1188,6 +1201,8 @@ final class MacPlayerModel {
         endObserver = nil
         player?.pause()
         player = nil
+        absProgressTrust.beginLoad()
+        absRestorePending = false
         isPlaying = false
         currentTime = 0
         duration = 0
@@ -1290,13 +1305,13 @@ final class MacPlayerModel {
         if shouldJumpToChapterStartForHoursLevel(pausedDuration: pausedDuration),
             hasChapters, chapters.indices.contains(currentChapterIndex)
         {
-            seek(to: chapterFloor)
+            seek(to: chapterFloor, source: .automatic)
             return
         }
 
         let rewind = smartRewindAmount(forPausedDuration: pausedDuration)
         guard rewind > 0 else { return }
-        seek(to: max(chapterFloor, currentTime - rewind))
+        seek(to: max(chapterFloor, currentTime - rewind), source: .automatic)
     }
 
     private func smartRewindAmount(forPausedDuration pausedDuration: TimeInterval) -> Double {
@@ -1349,17 +1364,43 @@ final class MacPlayerModel {
         seek(to: max(floor, currentTime - Double(skipBackInterval)))
     }
 
-    func seek(to seconds: Double) {
-        guard let player = self.player else { return }
+    var trustedABSPosition: Double? {
+        guard let position = player?.currentTime().seconds,
+            absProgressTrust.canPush(position: position, restorePending: absRestorePending)
+        else { return nil }
+        return position
+    }
+
+    enum SeekSource: Equatable {
+        case user, checkpoint, remote, automatic
+    }
+
+    func seek(to seconds: Double, source: SeekSource = .user) {
+        guard let player, seconds.isFinite, seconds >= 0,
+            source != .automatic || !absRestorePending
+        else { return }
+        let previousTrust = absProgressTrust
+        absProgressTrust.beginLoad()
+        let seekGeneration = absProgressTrust.generation
+        absRestorePending = true
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
+            [weak self] succeeded in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.currentTime = seconds
-                self.refreshCurrentChapter()
-                self.updateNowPlayingElapsed()
-                self.persistResumeState()
-                self.maybePushABSProgress()
+                guard let self, self.absProgressTrust.generation == seekGeneration else { return }
+                self.absRestorePending = false
+                if succeeded {
+                    let position = self.player?.currentTime().seconds ?? seconds
+                    self.currentTime = position.isFinite ? position : seconds
+                    if source != .automatic || previousTrust.isTrusted {
+                        self.absProgressTrust.acceptPosition()
+                    }
+                    self.refreshCurrentChapter()
+                    self.updateNowPlayingElapsed()
+                    if source != .checkpoint { self.persistResumeState() }
+                    if source == .user { self.maybePushABSProgress() }
+                }
+                if source == .checkpoint { self.reconcileABSProgressOnLoad() }
             }
         }
     }
@@ -1375,13 +1416,14 @@ final class MacPlayerModel {
     }
 
     private func persistResumeState(updatedAt: Date = Date()) {
-        guard let currentURL else { return }
+        let position = absSyncRemoteItemID == nil ? currentTime : trustedABSPosition
+        guard player != nil, let currentURL, let position else { return }
         let bookID = audiobookID ?? currentURL.deletingLastPathComponent().absoluteString
         let state = MacPlaybackResumeState(
             audiobookID: bookID,
             trackURL: currentURL.absoluteString,
             trackIndex: currentTrackIndex,
-            position: currentTime,
+            position: position,
             updatedAt: updatedAt
         )
         state.save(to: defaults)
@@ -1389,19 +1431,19 @@ final class MacPlayerModel {
     }
 
     private func restoreResumePositionIfNeeded() {
-        guard
-            let state = loadResumeState(),
-            let currentURL,
-            state.matches(audiobookID: audiobookID, trackURL: currentURL)
+        let checkpoint = loadResumeState()
+        guard let checkpoint, let currentURL,
+            absSyncRemoteItemID == nil || checkpoint.audiobookID == audiobookID,
+            checkpoint.matches(audiobookID: audiobookID, trackURL: currentURL),
+            checkpoint.position.isFinite, checkpoint.position >= 0
         else {
+            reconcileABSProgressOnLoad()
             return
         }
 
         let knownDuration = duration > 0 ? duration : nil
-        let position = state.clampedPosition(duration: knownDuration)
-        guard position > 0 else { return }
-        currentTime = position
-        seek(to: position)
+        let position = checkpoint.clampedPosition(duration: knownDuration)
+        seek(to: position, source: .checkpoint)
     }
 
     private func loadResumeState() -> MacPlaybackResumeState? {
@@ -1443,7 +1485,7 @@ final class MacPlayerModel {
         case .none:
             break
         case .seek(let target):
-            seek(to: target)
+            seek(to: target, source: .automatic)
             currentTime = target
         case .fireSleep:
             sleepTimer.evaluateAtChapterEnd()
@@ -1465,7 +1507,7 @@ final class MacPlayerModel {
         if let target = MacBookmarkLoopDecision.seekBackTarget(
             currentTime: currentTime, bookmarkTimes: times, speed: playbackRate)
         {
-            seek(to: target)
+            seek(to: target, source: .automatic)
             currentTime = target
         }
     }

@@ -217,7 +217,7 @@ struct MacAudiobookshelfParityTests {
             "Progress push must be throttled via the shared ABSProgressSync policy.")
         #expect(
             src.contains("func reconcileABSProgressOnLoad()")
-                && src.contains("ABSProgressReconciler.decide("),
+                && src.contains("ABSProgressReconciler.decideForLoad("),
             "Load-time reconciliation must use the shared ABSProgressReconciler.")
     }
 

@@ -206,6 +206,7 @@ extension PlayerModel {
     /// cheap nil-check, not a DB hit every tick). Call when a book finishes loading.
     func refreshABSSyncIdentity() {
         absLastPushAt = nil
+        absSyncBookServerID = nil
         guard let db = databaseService,
             let id = bookIdentityURL?.absoluteString,
             let record = try? AudiobookDAO(db: db.writer).get(id)
@@ -214,11 +215,45 @@ extension PlayerModel {
             return
         }
         absSyncRemoteItemID = record.sourceType == "audiobookshelf" ? record.remoteItemID : nil
+        absSyncBookServerID = record.serverID
+    }
+
+    var canSaveABSCheckpoint: Bool {
+        absSyncRemoteItemID == nil || canPushABSPosition
+    }
+
+    var canApplyPendingABSBookTimeSeek: Bool {
+        if state.pendingBookTimeSeekSuppressesProgressPush, absProgressLoadIdentity == nil {
+            state.pendingBookTimeSeek = nil
+            state.pendingBookTimeSeekSuppressesProgressPush = false
+            return false
+        }
+        return absSyncRemoteItemID == nil || state.hasCompleteABSBookTimeline
+    }
+
+    private var canPushABSPosition: Bool {
+        audioEngine.isItemLoaded && state.hasCompleteABSBookTimeline
+            && state.absProgressTrust.canPush(
+                position: cumulativePlaybackTime,
+                restorePending: !state.absRestoreComplete || state.pendingBookTimeSeek != nil)
+    }
+
+    private var absProgressLoadIdentity: ABSProgressLoadIdentity? {
+        guard let bookID = bookIdentityURL?.absoluteString,
+            let itemID = absSyncRemoteItemID, let serverID = absSyncBookServerID,
+            absServiceServerID == serverID, (try? absServerDAO?.current())?.id == serverID
+        else { return nil }
+        return ABSProgressLoadIdentity(
+            bookID: bookID, serverID: serverID, itemID: itemID,
+            generation: state.absProgressTrust.generation)
     }
 
     /// Throttled push of the current book-absolute position to ABS. No-op for non-ABS books.
     func maybePushABSProgress(force: Bool = false) {
-        guard let itemID = absSyncRemoteItemID, let service = makeAudiobookshelfService() else {
+        guard absSyncRemoteItemID != nil, canPushABSPosition,
+            let service = makeAudiobookshelfService(),
+            let identity = absProgressLoadIdentity
+        else {
             return
         }
         let now = Date().timeIntervalSince1970
@@ -235,32 +270,55 @@ extension PlayerModel {
         // first track (CODE_AUDIT §5.20).
         let duration = state.effectiveBookDuration
         let finished = ABSProgressSync.isFinished(currentTime: current, duration: duration)
-        Task {
+        Task { [weak self] in
+            guard let self, self.absService === service,
+                (try? self.absServerDAO?.current())?.id == identity.serverID
+            else { return }
             try? await service.patchProgress(
-                itemID: itemID, currentTime: current, duration: duration, isFinished: finished)
+                itemID: identity.itemID, currentTime: current, duration: duration,
+                isFinished: finished)
         }
     }
 
     /// On ABS-book load: pull ABS progress, reconcile vs local, and either re-seek (single-track
     /// only in v1) or push local. Runs async after the normal local restore; never blocks playback.
     func reconcileABSProgressOnLoad() {
-        guard let itemID = absSyncRemoteItemID, let service = makeAudiobookshelfService(),
-            let folder = folderURL
+        guard absSyncRemoteItemID != nil, state.absRestoreComplete,
+            state.pendingBookTimeSeek == nil, let service = makeAudiobookshelfService(),
+            let identity = absProgressLoadIdentity, let folder = folderURL
         else { return }
-        let localUpdatedAt = PlaylistManifestService.read(from: folder)?.playbackState.updatedAt
+        let localUpdatedAt =
+            canPushABSPosition
+            ? PlaylistManifestService.read(from: folder)?.playbackState.updatedAt : nil
+        let hasCheckpoint =
+            persistence.getBookProgress(
+                for: identity.bookID, folderURL: persistenceFolderURL) != nil
         Task { [weak self] in
-            guard let remote = try? await service.getProgress(itemID: itemID) else { return }
-            guard let self else { return }
-            let decision = ABSProgressReconciler.decide(
-                localTime: self.cumulativePlaybackTime,
-                localUpdatedAt: localUpdatedAt,
-                remoteTime: remote.currentTime,
-                remoteUpdatedAt: remote.lastUpdate.map(Double.init))
+            let remote: ABSMediaProgressResponse?
+            do {
+                remote = try await service.getProgress(itemID: identity.itemID)
+            } catch {
+                return
+            }
+            guard let self, self.audioEngine.isItemLoaded,
+                self.absService === service
+            else { return }
+            let current = self.absProgressLoadIdentity
+            if current == identity, remote == nil, !hasCheckpoint,
+                self.state.pendingBookTimeSeek == nil
+            {
+                // ABS confirmed that starting from the default position is safe.
+                self.state.absProgressTrust.confirmNoCheckpoint()
+            }
+            let decision = ABSProgressReconciler.decideForLoad(
+                requested: identity, current: current,
+                localTime: self.cumulativePlaybackTime, localUpdatedAt: localUpdatedAt,
+                localPositionTrusted: self.canPushABSPosition,
+                remoteTime: remote?.currentTime,
+                remoteUpdatedAt: remote?.lastUpdate.map(Double.init))
             switch decision {
             case .seekLocalTo(let target):
-                await MainActor.run {
-                    self.seekToBookTimeFromABS(target)
-                }
+                self.seekToBookTimeFromABS(target)
             case .pushLocal:
                 self.maybePushABSProgress(force: true)
             case .noop:
@@ -270,10 +328,15 @@ extension PlayerModel {
     }
 
     private func seekToBookTimeFromABS(_ target: Double) {
-        guard target >= 0 else { return }
+        guard target.isFinite, target >= 0 else { return }
+        if !state.hasCompleteABSBookTimeline {
+            state.pendingBookTimeSeek = target
+            state.pendingBookTimeSeekSuppressesProgressPush = true
+            return
+        }
         if let resolved = state.bookTimeIndex.resolve(bookTime: target) {
             if resolved.trackIndex == currentIndex {
-                seek(toSeconds: resolved.offset)
+                playbackController.seek(toSeconds: resolved.offset, chosenByUser: false)
             } else if tracks.indices.contains(resolved.trackIndex) {
                 state.pendingBookTimeSeek = target
                 state.pendingBookTimeSeekSuppressesProgressPush = true
@@ -290,7 +353,7 @@ extension PlayerModel {
         }
 
         if tracks.count == 1, target <= (durationSeconds ?? .greatestFiniteMagnitude) {
-            seek(toSeconds: target)
+            playbackController.seek(toSeconds: target, chosenByUser: false)
         }
     }
 

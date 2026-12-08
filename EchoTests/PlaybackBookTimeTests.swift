@@ -149,6 +149,21 @@ import Testing
         #expect(state.bookTime(forCurrentTrackOffset: 25) == 125)
     }
 
+    @Test func absLaterTrackNeedsKnownBookOffsetBeforeRestoreOrPush() {
+        let state = PlaybackState()
+        let first = Track(url: URL(string: "file:///lib/01.mp3")!, title: "One")
+        let second = Track(url: URL(string: "file:///lib/02.mp3")!, title: "Two")
+        state.tracks = [first, second]
+        state.currentIndex = 1
+
+        #expect(!state.hasCompleteABSBookTimeline)
+        state.bookTimeIndex = PlaybackBookTimeIndex(orderedTracks: [(second, 100)])
+        #expect(!state.hasCompleteABSBookTimeline)
+        state.bookTimeIndex = PlaybackBookTimeIndex(orderedTracks: [(first, 10), (second, 100)])
+        #expect(state.hasCompleteABSBookTimeline)
+        #expect(state.trackOffset(forBookTime: 15, trackID: second.id) == 5)
+    }
+
     @Test func multiTrackBookTimeSeekDefersUntilIndexExists() {
         let state = PlaybackState()
         state.tracks = [
