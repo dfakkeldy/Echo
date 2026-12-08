@@ -197,6 +197,8 @@ struct PDFDocumentView: View {
     /// Exact boxes of the current spoken word, from the PDF's read-along file.
     /// When set, it replaces the search for `activeWordTerm`.
     @State private var activeWordBox: PDFWordBox?
+    @State private var pdfOpen: Signposts.Interval?
+    @State private var measuredPDF: PDFDocument?
 
     var body: some View {
         ZStack {
@@ -215,6 +217,7 @@ struct PDFDocumentView: View {
                     activeWordPositionKey: activeWordPositionKey,
                     activeWordBox: activeWordBox,
                     isPlaying: model.isPlaying,
+                    onPageLayout: pageLayoutCallback(for: document),
                     onStateChange: { state in
                         updateCurrentPDFState(state)
                     },
@@ -250,7 +253,14 @@ struct PDFDocumentView: View {
             id: PDFLoadRequest(
                 folderURL: folderURL, bookURL: bookURL, reloadToken: pdfLoadToken)
         ) {
+            finishPDFOpen()
+            pdfOpen = Signposts.begin(Signposts.pdf, "PDF.open")
             await loadPDF(for: folderURL)
+            guard !Task.isCancelled else { return }
+            if pdfDocument == nil {
+                finishPDFOpen()
+                model.finishReaderTabSwitch()
+            }
             // Load the read-along controller after the document is ready.
             // Uses the same databaseService the rest of the reader uses.
             if let db = model.databaseService?.writer {
@@ -259,6 +269,7 @@ struct PDFDocumentView: View {
                 readAlong = controller
             }
         }
+        .onDisappear(perform: finishPDFOpen)
         .onChange(of: model.pendingPDFViewStateRestore) { _, state in
             if let state {
                 restorePDFViewState = state
@@ -364,6 +375,21 @@ struct PDFDocumentView: View {
         }
     }
 
+    private func finishPDFOpen() {
+        pdfOpen?.end()
+        pdfOpen = nil
+        measuredPDF = nil
+    }
+
+    private func pageLayoutCallback(for document: PDFDocument) -> (() -> Void)? {
+        guard measuredPDF === document, let measurement = pdfOpen else { return nil }
+        return {
+            guard pdfOpen?.id == measurement.id else { return }
+            finishPDFOpen()
+            model.finishReaderTabSwitch()
+        }
+    }
+
     private func loadPDF(for folderURL: URL) async {
         do {
             let currentTitle = model.currentTitle
@@ -382,6 +408,7 @@ struct PDFDocumentView: View {
             model.currentPDFViewState = savedState
             try Task.checkCancellation()
             pdfDocument = document
+            measuredPDF = document
         } catch is CancellationError {
             return
         } catch {
@@ -622,6 +649,17 @@ struct PDFDocumentView: View {
 
 // MARK: - PDFKitView
 
+private final class MeasuredPDFView: PDFView {
+    var onPageLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard window != nil, !bounds.isEmpty, !visiblePages.isEmpty, let onPageLayout else { return }
+        self.onPageLayout = nil
+        Task { @MainActor in onPageLayout() }
+    }
+}
+
 private struct PDFKitView: UIViewRepresentable {
     let document: PDFDocument
     @Binding var restoreState: PDFViewState?
@@ -636,12 +674,14 @@ private struct PDFKitView: UIViewRepresentable {
     let activeWordBox: PDFWordBox?
     /// Whether narration is actively playing. Auto-follow is suppressed when false.
     let isPlaying: Bool
+    let onPageLayout: (() -> Void)?
     let onStateChange: (PDFViewState) -> Void
     let onLongPress: (PDFLongPressHit) -> Void
     let onAction: (PDFDocumentAction, PDFViewState) -> Bool
 
     func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
+        let pdfView = MeasuredPDFView()
+        pdfView.onPageLayout = onPageLayout
         pdfView.backgroundColor = .clear
         pdfView.document = document
         pdfView.autoScales = true
@@ -684,6 +724,7 @@ private struct PDFKitView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
+        (uiView as? MeasuredPDFView)?.onPageLayout = onPageLayout
         context.coordinator.parent = self
 
         if uiView.document != document {

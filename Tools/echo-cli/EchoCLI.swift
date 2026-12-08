@@ -8,6 +8,14 @@ import Foundation
 
 @main
 struct EchoCLI: AsyncParsableCommand {
+    private static var performanceCommands: [any ParsableCommand.Type] {
+        #if PERF_FIXTURES
+            [MakePerformanceFixtureCommand.self]
+        #else
+            []
+        #endif
+    }
+
     static let configuration = CommandConfiguration(
         commandName: "echo-cli",
         abstract: "Echo narration/alignment tools.",
@@ -22,7 +30,7 @@ struct EchoCLI: AsyncParsableCommand {
             VerifySidecarCommand.self,
             ExportBlocksCommand.self,
             ExportVideoCommand.self,
-        ])
+        ] + performanceCommands)
 
     /// Render version + build configuration, so an overnight log (or
     /// `echo-cli --version`) reveals an accidentally slow Debug binary.

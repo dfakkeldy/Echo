@@ -5,6 +5,7 @@ nonisolated enum MarkPassageResult: Equatable, Sendable {
     case saved
     case unavailable
     case failed
+    case notSaving
 }
 
 nonisolated struct MarkedPassageCaptureRequest: Equatable, Sendable {
@@ -20,9 +21,11 @@ nonisolated enum MarkedPassageCapture {
         isItemLoaded: Bool,
         time: TimeInterval,
         snippet: String?,
+        isSaving: Bool = true,
         persist: (MarkedPassageCaptureRequest) throws -> Void,
         onFailure: (Error) -> Void = { _ in }
     ) -> MarkPassageResult {
+        guard isSaving else { return .notSaving }
         guard let bookID, bookID.isEmpty == false, isItemLoaded, time.isFinite else {
             return .unavailable
         }

@@ -37,7 +37,10 @@ struct Echo_macOSApp: App {
     @State private var batchService: MacBatchProcessingService
     @State private var showBatchQueue = false
 
+    @State private var launchInterval: Signposts.Interval?
+
     init() {
+        _launchInterval = State(initialValue: Signposts.begin(Signposts.launch, "Launch.AppInit"))
         // Resolve the shared database once, then hand the same instance to the
         // batch service so both the queue and the rest of the app write through
         // a single `DatabaseService`/writer.
@@ -53,7 +56,6 @@ struct Echo_macOSApp: App {
         _dbService = State(initialValue: db)
         _settings = State(initialValue: settings)
         _batchService = State(initialValue: batchService)
-        MetricKitDiagnosticsController.shared.start()
         NotificationCenter.default.addObserver(
             forName: NSApplication.didFinishLaunchingNotification,
             object: nil,
@@ -80,9 +82,14 @@ struct Echo_macOSApp: App {
                 .customFont(.body, appFont: settings.appFont)
                 .frame(minWidth: 900, minHeight: 560)
                 .background(MacMainWindowActivator())
+                .onAppear {
+                    launchInterval?.end()
+                    launchInterval = nil
+                }
                 // Restore after the window exists so startup cannot block launch/quit handling.
                 .task {
                     player.restoreLastFileAfterLaunch()
+                    MetricKitDiagnosticsController.shared.start()
                     batchService.resumeOnLaunch()
                 }
                 .onChange(of: player.openFileRequestToken) { _, newValue in
@@ -333,15 +340,7 @@ struct Echo_macOSApp: App {
     /// Marks the current playback position as a passage for later flashcard
     /// conversion, via the shared database's MarkedPassageDAO.
     private func markPassage() {
-        guard let audiobookID = player.audiobookID, player.hasMedia else { return }
-        let dao = MarkedPassageDAO(db: dbService.writer)
-        _ = try? dao.insert(
-            audiobookID: audiobookID,
-            mediaTimestamp: player.currentTime,
-            endTimestamp: nil,
-            transcriptSnippet: nil,
-            note: nil
-        )
+        player.markPassage(database: dbService)
     }
 
     // MARK: - Open Panel
@@ -500,6 +499,18 @@ struct Echo_macOSApp: App {
     }
 
     private static func makeLaunchDatabase() -> DatabaseService {
+        #if PERF_FIXTURES
+            if PerformanceFixtures.argumentIsPresent {
+                do {
+                    guard let fixture = try PerformanceFixtures.stagedDatabase() else {
+                        preconditionFailure("Missing performance database")
+                    }
+                    return try DatabaseService(databaseURL: fixture)
+                } catch {
+                    preconditionFailure("Cannot open performance database: \(error)")
+                }
+            }
+        #endif
         #if DEBUG
             return makeInMemoryDB()
         #else

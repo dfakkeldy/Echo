@@ -18,6 +18,8 @@ struct MacPDFReaderView: View {
     @Environment(MacPlayerModel.self) private var player
     @Environment(DatabaseService.self) private var dbService
 
+    @State private var pdfOpen: Signposts.Interval?
+    @State private var measuredPDF: PDFDocument?
     @State private var document: PDFDocument?
     @State private var readAlong = PDFReadAlongController()
     @State private var activePageIndex: Int?
@@ -44,6 +46,7 @@ struct MacPDFReaderView: View {
                     highlightPositionKey: highlightPositionKey,
                     highlightBox: highlightBox,
                     isPlaying: player.isPlaying,
+                    onPageLayout: pageLayoutCallback(for: document),
                     onSaveVocabulary: { performSaveVocabulary($0) },
                     onBookmarkHere: { player.addBookmarkAtCurrentTime() }
                 )
@@ -53,8 +56,28 @@ struct MacPDFReaderView: View {
                     description: Text(loadError ?? "This book has no source PDF to display."))
             }
         }
-        .task(id: player.audiobookID) { await load() }
+        .task(id: player.audiobookID) {
+            finishPDFOpen()
+            pdfOpen = Signposts.begin(Signposts.pdf, "PDF.open")
+            await load()
+            if !Task.isCancelled && document == nil { finishPDFOpen() }
+        }
+        .onDisappear(perform: finishPDFOpen)
         .task(id: player.audiobookID) { await trackCurrentPage() }
+    }
+
+    private func finishPDFOpen() {
+        pdfOpen?.end()
+        pdfOpen = nil
+        measuredPDF = nil
+    }
+
+    private func pageLayoutCallback(for document: PDFDocument) -> (() -> Void)? {
+        guard measuredPDF === document, let measurement = pdfOpen else { return nil }
+        return {
+            guard pdfOpen?.id == measurement.id else { return }
+            finishPDFOpen()
+        }
     }
 
     // MARK: Load
@@ -76,6 +99,7 @@ struct MacPDFReaderView: View {
             return
         }
         document = doc
+        measuredPDF = doc
         readAlong.load(audiobookID: audiobookID, db: dbService.writer)
     }
 
@@ -166,11 +190,13 @@ private struct MacPDFKitRepresentable: NSViewRepresentable {
     let highlightPositionKey: String?
     let highlightBox: PDFWordBox?
     let isPlaying: Bool
+    let onPageLayout: (() -> Void)?
     let onSaveVocabulary: (String) -> Void
     let onBookmarkHere: () -> Void
 
     func makeNSView(context: Context) -> MacPDFInteractiveView {
         let view = MacPDFInteractiveView()
+        view.onPageLayout = onPageLayout
         view.document = document
         view.autoScales = true
         view.displayMode = .singlePageContinuous
@@ -181,6 +207,7 @@ private struct MacPDFKitRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MacPDFInteractiveView, context: Context) {
+        nsView.onPageLayout = onPageLayout
         if nsView.document !== document { nsView.document = document }
         nsView.onSaveVocabulary = onSaveVocabulary
         nsView.onBookmarkHere = onBookmarkHere
@@ -206,6 +233,15 @@ private struct MacPDFKitRepresentable: NSViewRepresentable {
 /// long-press menu. Look Up uses the system Dictionary popover directly
 /// (`NSView.showDefinition`), so it needs no SwiftUI round-trip.
 final class MacPDFInteractiveView: PDFView {
+    var onPageLayout: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        guard window != nil, !bounds.isEmpty, !visiblePages.isEmpty, let onPageLayout else { return }
+        self.onPageLayout = nil
+        Task { @MainActor in onPageLayout() }
+    }
+
     var onSaveVocabulary: ((String) -> Void)?
     var onBookmarkHere: (() -> Void)?
 

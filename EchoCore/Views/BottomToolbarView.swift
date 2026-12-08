@@ -85,11 +85,14 @@ struct BottomToolbarView: View {
     }
 
     private func markPassage() {
+        let acknowledgement = Signposts.begin(Signposts.capture, "Capture.ack")
+        Haptic.play(.light)
+        acknowledgement.end()
         let result = model.markPassageAtCurrentTime()
         switch result {
         case .saved:
             Haptic.notify(.success)
-        case .unavailable, .failed:
+        case .unavailable, .failed, .notSaving:
             Haptic.notify(.error)
         }
 

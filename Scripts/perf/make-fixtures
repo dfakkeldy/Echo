@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 2 ]; then
+    echo "Usage: $0 <Echo Perf echo-cli executable> <new output directory> [--runtime-root <path>]" >&2
+    exit 2
+fi
+
+cli=$1
+shift
+exec "$cli" make-performance-fixture "$@"

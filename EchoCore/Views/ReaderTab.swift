@@ -46,6 +46,7 @@ struct ReaderTab: View {
     @Environment(FreeTierGate.self) var freeTierGate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var readerOpen: Signposts.Interval?
     @State internal var viewModel: ReaderFeedViewModel?
     @State internal var showChapterPickerForBlockID: String? = nil
     @State internal var showCardColorPickerForBlockID: String? = nil
@@ -203,6 +204,12 @@ struct ReaderTab: View {
                     viewportAnchor: viewportAnchor,
                     viewportPublicationContext: viewportPublicationContext,
                     onViewportAnchorCaptured: onViewportAnchorCaptured,
+                    onParagraphVisible: readerOpen.map { measurement in
+                        {
+                            guard readerOpen?.id == measurement.id else { return }
+                            finishReaderOpen()
+                        }
+                    },
                     reduceMotion: reduceMotion,
                     onReturnTargetResolved: onReturnTargetResolved,
                     topPartTitle: $topPartTitle,
@@ -483,6 +490,7 @@ struct ReaderTab: View {
         readerRootContent()
             .animation(.easeInOut(duration: 0.25), value: isHeaderVisible)
             .onAppear(perform: prepareReader)
+            .onDisappear(perform: finishReaderOpen)
             .onChange(of: settingsManager.appFont) { _, newFont in
                 updateReaderAppFont(newFont)
             }
@@ -698,7 +706,15 @@ struct ReaderTab: View {
         }
     }
 
+    private func finishReaderOpen() {
+        readerOpen?.end()
+        readerOpen = nil
+        model.finishReaderTabSwitch()
+    }
+
     private func prepareReader() {
+        readerOpen?.end()
+        readerOpen = Signposts.begin(Signposts.reader, "Reader.open")
         let overrides = BookPreferencesService.loadOverrides(for: audiobookID)
         readerSettings = ReaderSettings.resolved(
             fontSizeOverride: nil,
@@ -1049,6 +1065,8 @@ struct ReaderTab: View {
     /// which refreshes progress/artwork/now-playing) — not the bare engine seek —
     /// and gives feedback instead of a silent no-op when the block has no audio yet.
     private func tapBlock(_ blockID: String) {
+        let interval = Signposts.begin(Signposts.reader, "Reader.tapSeek")
+        defer { interval.end() }
         guard let vm = viewModel else { return }
         let time = vm.audioStartTime(for: blockID, audiobookID: audiobookID)
         switch CardTapDecision.make(time: time) {
@@ -1068,6 +1086,8 @@ struct ReaderTab: View {
     /// call site and it calls either `tapWord` (when `onTapWord` is set) or
     /// `tapBlock`, never both.
     private func tapWord(_ blockID: String, _ wordIndex: Int?) {
+        let interval = Signposts.begin(Signposts.reader, "Reader.tapSeek")
+        defer { interval.end() }
         guard let vm = viewModel else { return }
         let wordTime = wordIndex.flatMap { vm.wordTiming(blockID: blockID, wordIndex: $0)?.start }
         let time = wordTime ?? vm.audioStartTime(for: blockID, audiobookID: audiobookID)

@@ -220,6 +220,8 @@ struct StatsView: View {
     // MARK: - Loaders
 
     private func loadAll() async {
+        let interval = Signposts.begin(Signposts.stats, "StatsLoad")
+        defer { interval.end() }
         await loadOverview()
         await loadBucketed()
         await loadListeningInsights()

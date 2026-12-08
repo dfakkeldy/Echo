@@ -14,6 +14,15 @@
         func alignBlock(
             _ blockID: String, to time: TimeInterval, source: AlignmentAnchorRecord.Source
         ) {
+            let acknowledgement = Signposts.begin(Signposts.reader, "Reader.edit.ack")
+            let result = Signposts.begin(Signposts.reader, "Reader.edit.result")
+            var published = false
+            defer {
+                if !published {
+                    acknowledgement.end()
+                    result.end()
+                }
+            }
             guard let db = model.databaseService else { return }
             let audiobookID = self.audiobookID
             let alignmentService = AlignmentService(db: db.writer, audiobookID: audiobookID)
@@ -23,7 +32,10 @@
                 viewModel?.reload()
 
                 // Haptic confirmation
+                result.end()
                 haptic.impactOccurred()
+                acknowledgement.end()
+                published = true
 
                 // Visual pulse on the aligned card
                 pulseResetTask?.cancel()

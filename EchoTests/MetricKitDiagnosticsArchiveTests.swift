@@ -14,42 +14,44 @@ struct MetricKitDiagnosticsArchiveTests {
         return (archive, root)
     }
 
-    @Test func storesDiagnosticPayloadsAsLocalJSON() throws {
-        let (archive, root) = try makeArchive()
-        let receivedAt = Date(timeIntervalSince1970: 1_750_000_000)
-
-        let written = try archive.storeDiagnosticPayloads(
-            [Data(#"{"crashDiagnostics":[]}"#.utf8)],
-            receivedAt: receivedAt
+    @Test func keepsNewestDiagnosticPayloadsAndRetainsLegacyFilesUntilPruned() throws {
+        let (archive, root) = try makeArchive(maxRetainedPayloads: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let older = MetricKitDiagnosticsArchive.Payload(
+            data: Data("older".utf8), start: start, end: start.addingTimeInterval(60)
         )
+        let newer = MetricKitDiagnosticsArchive.Payload(
+            data: Data("newer".utf8), start: start, end: start.addingTimeInterval(120)
+        )
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let legacy = root.appendingPathComponent("diagnostic-2025-05-01T00-00-00Z-000.json")
+        try Data("legacy".utf8).write(to: legacy)
 
-        #expect(written.count == 1)
-        let file = try #require(written.first)
-        #expect(file.deletingLastPathComponent() == root)
-        #expect(file.lastPathComponent.hasPrefix("diagnostic-2025-06-15T15-06-40Z-000.json"))
-        #expect(try Data(contentsOf: file) == Data(#"{"crashDiagnostics":[]}"#.utf8))
+        _ = try archive.store([newer, older], kind: .diagnostic)
+        let files = try archive.storedPayloadURLs()
+        #expect(try files.map { try Data(contentsOf: $0) } == [older.data, newer.data])
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
     }
 
-    @Test func keepsNewestPayloadsWithinRetentionLimit() throws {
-        let (archive, _) = try makeArchive(maxRetainedPayloads: 2)
-
-        _ = try archive.storeDiagnosticPayloads(
-            [Data("one".utf8)],
-            receivedAt: Date(timeIntervalSince1970: 1_750_000_000)
-        )
-        _ = try archive.storeDiagnosticPayloads(
-            [Data("two".utf8)],
-            receivedAt: Date(timeIntervalSince1970: 1_750_000_060)
-        )
-        _ = try archive.storeDiagnosticPayloads(
-            [Data("three".utf8)],
-            receivedAt: Date(timeIntervalSince1970: 1_750_000_120)
+    @Test func replayAfterRelaunchUsesPayloadTimeRange() throws {
+        let (archive, root) = try makeArchive(maxRetainedPayloads: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let end = start.addingTimeInterval(60)
+        let original = MetricKitDiagnosticsArchive.Payload(data: Data("first".utf8), start: start, end: end)
+        let revised = MetricKitDiagnosticsArchive.Payload(data: Data("revised".utf8), start: start, end: end)
+        let newer = MetricKitDiagnosticsArchive.Payload(
+            data: Data("next".utf8), start: start.addingTimeInterval(86_400),
+            end: end.addingTimeInterval(86_400)
         )
 
-        let files = try archive.storedPayloadURLs()
-        #expect(files.map(\.lastPathComponent) == [
-            "diagnostic-2025-06-15T15-07-40Z-000.json",
-            "diagnostic-2025-06-15T15-08-40Z-000.json",
-        ])
+        #expect(try archive.store([original], kind: .metric).count == 1)
+        let reopened = MetricKitDiagnosticsArchive(directory: root, maxRetainedPayloads: 2)
+        #expect(try reopened.store([revised, newer], kind: .metric).count == 1)
+        #expect(try reopened.storedPayloadURLs(kind: .metric).count == 2)
+
+        #expect(try archive.store([original, revised, original], kind: .diagnostic).count == 2)
+        #expect(try archive.store([original], kind: .diagnostic).isEmpty)
     }
 }
