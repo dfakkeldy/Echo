@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 import GRDB
+import UIKit
 import os.log
 
 /// Mark-later passage capture — the replacement for inline flashcard popups.
@@ -19,13 +20,16 @@ extension PlayerModel {
     @discardableResult
     func markPassageAtCurrentTime() -> MarkPassageResult {
         guard let db = databaseService else { return .unavailable }
-
+        let interval = Signposts.begin(Signposts.capture, "Capture.result")
+        defer { interval.end() }
         let time = audioEngine.currentTime
-        return MarkedPassageCapture.capture(
+        let isSaving = db.dbPath != ":memory:"
+        let result = MarkedPassageCapture.capture(
             bookID: bookIdentityURL?.absoluteString,
             isItemLoaded: audioEngine.isItemLoaded,
             time: time,
-            snippet: time.isFinite ? resolveSnippet(at: time) : nil,
+            snippet: isSaving && time.isFinite ? resolveSnippet(at: time) : nil,
+            isSaving: isSaving,
             persist: { request in
                 _ = try MarkedPassageDAO(db: db.writer).insert(
                     audiobookID: request.audiobookID,
@@ -41,6 +45,15 @@ extension PlayerModel {
                 )
             }
         )
+        if result == .notSaving {
+            FeedbackPresenter(.failed(.notSaving), context: .screenOn).present(
+                haptic: { _ in },
+                earcon: { _ in },
+                announce: { UIAccessibility.post(notification: .announcement, argument: $0) },
+                capsule: { _ in }
+            )
+        }
+        return result
     }
 
     private func resolveSnippet(at timestamp: TimeInterval) -> String? {

@@ -536,6 +536,8 @@ final class NarrationService {
         chapterTitle: String? = nil,
         onBlockProgress: (@MainActor (NarrationRenderProgress) -> Void)? = nil
     ) async throws -> RenderedNarrationFile {
+        let interval = Signposts.begin(Signposts.narration, "Narration.renderSegment")
+        defer { interval.end() }
         let savedTitle = Self.savedTitle(
             displayNumber: chapterDisplayNumber, blocks: blocks, chapterTitle: chapterTitle)
         let rendered = try await renderSegmentFile(
@@ -921,6 +923,9 @@ final class NarrationService {
         fmEnabled: Bool,
         onBlockProgress: (@MainActor (NarrationRenderProgress) -> Void)?
     ) async throws -> RenderedNarrationFile {
+        var firstAudio: Signposts.Interval? = Signposts.begin(Signposts.narration, "Narration.firstAudio")
+        defer { firstAudio?.end() }
+
         let (plan, resolvedVoice) = try await voicedRenderPlan(
             blocks: blocks,
             voice: voice,
@@ -1018,6 +1023,8 @@ final class NarrationService {
                     for synthesized in synthesizedChunks {
                         let chunk = synthesized.audio
                         let chunkStartInFile = cursor + blockDuration
+                        firstAudio?.end()
+                        firstAudio = nil
                         try await stream.append(chunk)
                         timing.appendSpeech(
                             text: synthesized.plan.displayText,
@@ -1385,6 +1392,8 @@ final class NarrationService {
         occurrenceOverrides: PronunciationOccurrenceOverrides,
         fmEnabled: Bool
     ) async -> [NarrationPreparedBlock] {
+        let interval = Signposts.begin(Signposts.narration, "Narration.prepare")
+        defer { interval.end() }
         let normalizedByID = await Self.normalizeBlocksOffMain(blocks)
         var prepared: [NarrationPreparedBlock] = []
         prepared.reserveCapacity(blocks.count)

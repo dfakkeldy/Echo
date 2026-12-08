@@ -206,6 +206,8 @@ nonisolated enum ContainerPathRepair {
         coversDirectory: URL? = nil,
         fileManager: FileManager = .default
     ) throws -> Int {
+        let interval = Signposts.begin(Signposts.launch, "Launch.ContainerRepair")
+        defer { interval.end() }
         let ids = try writer.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM audiobook ORDER BY added_at")
         }

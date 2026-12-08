@@ -85,6 +85,8 @@ struct MacReaderFeedView: View {
         let chapterByBlockID: [String: Int]
     }
 
+    @State private var readerOpen: Signposts.Interval?
+
     var body: some View {
         VStack(spacing: 0) {
             headerView
@@ -173,6 +175,7 @@ struct MacReaderFeedView: View {
                                         )
                                         .equatable()
                                         .id(block.id)
+                                        .onAppear(perform: finishReaderOpen)
                                     }
                                 }
                                 Divider()
@@ -189,6 +192,10 @@ struct MacReaderFeedView: View {
             }
         }
         .frame(minWidth: 300)
+        .onAppear {
+            readerOpen = Signposts.begin(Signposts.reader, "Reader.open")
+        }
+        .onDisappear(perform: finishReaderOpen)
         .task(id: player.audiobookID) {
             await loadBlocks()
         }
@@ -246,7 +253,14 @@ struct MacReaderFeedView: View {
 
     // MARK: - Load blocks
 
+    private func finishReaderOpen() {
+        readerOpen?.end()
+        readerOpen = nil
+    }
+
     private func loadBlocks() async {
+        let interval = Signposts.begin(Signposts.reader, "Reader.reload")
+        defer { interval.end() }
         loadRevision &+= 1
         let revision = loadRevision
         let bookID = player.audiobookID
@@ -410,6 +424,8 @@ struct MacReaderFeedView: View {
     /// Uses the shared `timelineCache` built during load; an un-timed block is a
     /// no-op (no audio yet — macOS has no haptics for feedback).
     private func seekToBlock(_ blockID: String) {
+        let interval = Signposts.begin(Signposts.reader, "Reader.tapSeek")
+        defer { interval.end() }
         let time = timelineCache.first(where: { $0.blockID == blockID })?.start
         switch CardTapDecision.make(time: time) {
         case .seekAndPlay(let seconds):
@@ -426,9 +442,13 @@ struct MacReaderFeedView: View {
     /// DTW re-run on macOS.
     private func performAlignment(_ action: MacReaderAlignmentAction, on block: EPubBlockRecord) {
         guard let audiobookID = player.audiobookID else { return }
+        let acknowledgement = Signposts.begin(Signposts.reader, "Reader.edit.ack")
+        let result = Signposts.begin(Signposts.reader, "Reader.edit.result")
         let writer = dbService.writer
         let now = player.currentTime
         Task {
+            acknowledgement.end()
+            defer { result.end() }
             do {
                 let service = AlignmentService(db: writer, audiobookID: audiobookID)
                 switch action {

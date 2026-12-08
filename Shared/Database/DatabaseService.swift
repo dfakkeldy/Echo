@@ -31,6 +31,9 @@ final class DatabaseService {
         let path: String
 
         init(databaseURL: URL, token: DatabaseWorkToken? = nil) throws {
+            let open = Signposts.begin(Signposts.launch, "Launch.DatabaseOpen")
+            var openFinished = false
+            defer { if !openFinished { open.end() } }
             try token?.check()
             try FileManager.default.createDirectory(
                 at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -58,6 +61,8 @@ final class DatabaseService {
             // the pool was creating its first connection and observers.
             try token?.check()
             try DatabaseService.makeMigrator().migrate(writer)
+            open.end()
+            openFinished = true
             try token?.check()
             if token != nil {
                 try ContainerPathRepair.runForLaunch(writer: writer)

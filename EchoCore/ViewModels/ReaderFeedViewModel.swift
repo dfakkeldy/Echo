@@ -331,6 +331,8 @@ final class ReaderFeedViewModel {
     private nonisolated static func buildFeedState(
         audiobookID: String, searchQuery: String?, db: DatabaseWriter
     ) -> FeedState? {
+        let interval = Signposts.begin(Signposts.reader, "Reader.reload")
+        defer { interval.end() }
         let logger = Logger(category: "ReaderFeed")
         let blockDAO = EPubBlockDAO(db: db)
         let chapterDAO = ChapterDAO(db: db)

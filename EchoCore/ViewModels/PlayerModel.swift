@@ -88,8 +88,23 @@ final class PlayerModel {
 
     // MARK: - UI state (local to PlayerModel)
 
+    @ObservationIgnored private var readerTabSwitch: Signposts.Interval?
+
     /// The currently selected tab (Listen, Read, or Timeline).
-    var selectedTab: TabSelection = .nowPlaying
+    var selectedTab: TabSelection = .nowPlaying {
+        didSet {
+            guard oldValue != selectedTab else { return }
+            finishReaderTabSwitch()
+            if selectedTab == .read && (hasEPUB || hasPDF) {
+                readerTabSwitch = Signposts.begin(Signposts.reader, "ReaderTabSwitch")
+            }
+        }
+    }
+
+    func finishReaderTabSwitch() {
+        readerTabSwitch?.end()
+        readerTabSwitch = nil
+    }
 
     /// Programmatic navigation destination set by deep link handling.
     /// RootTabView observes this and appends it to the appropriate
@@ -1232,10 +1247,12 @@ final class PlayerModel {
         }
         playbackController.coordinator_saveProgress = { [weak self] folder, trackId, time in
             guard let self else { return }
+            let checkpoint = Signposts.begin(Signposts.player, "ResumeCheckpoint")
             let bookTime = self.state.bookTime(forCurrentTrackOffset: time)
             self.persistence.saveBookProgress(
                 for: folder, trackId: trackId, time: bookTime,
                 folderURL: self.persistenceFolderURL)
+            checkpoint.end()
             self.maybePushABSProgress()
         }
         playbackController.coordinator_stopSecurityScope = { [weak self] in
@@ -1608,6 +1625,8 @@ final class PlayerModel {
     /// Restores the last selected folder or file from a security-scoped bookmark,
     /// loading it without autoplay.
     func restoreLastSelectionIfPossible() {
+        let interval = Signposts.begin(Signposts.launch, "Launch.RestoreSelection")
+        defer { interval.end() }
         #if DEBUG && targetEnvironment(simulator)
             if let forcedSampleURL = MockMediaProvider.forcedSampleMediaURL() {
                 loadFolder(forcedSampleURL, autoplay: false)

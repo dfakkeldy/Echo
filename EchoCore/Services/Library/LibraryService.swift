@@ -628,6 +628,8 @@ struct LibraryService {
     nonisolated func shelfSnapshot(axis: LibraryAxis, includeUnavailable: Bool, listenedOnly: Bool)
         async throws -> ShelfSnapshot
     {
+        let interval = Signposts.begin(Signposts.shelf, "Shelf.snapshot")
+        defer { interval.end() }
         let books = try books(includeUnavailable: includeUnavailable, listenedOnly: listenedOnly)
         let siblings = try siblingEditionsMap(for: books)
         let ids = Array(Set(books.map(\.id))).sorted()
@@ -716,6 +718,8 @@ struct LibraryService {
         },
         now: () -> Date = { Date() }
     ) async -> Bool {
+        let interval = Signposts.begin(Signposts.shelf, "Shelf.regroup")
+        defer { interval.end() }
         var changed = false
         do {
             if try await pruneEmptyContainerRows(now: now()) > 0 { changed = true }

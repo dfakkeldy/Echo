@@ -14,6 +14,8 @@
         /// Thin wrapper that gathers a snapshot of the current state and delegates
         /// dictionary assembly to `WatchStateContextBuilder`.
         func watchStateContext() -> [String: Any] {
+            let interval = Signposts.begin(Signposts.watch, "WatchContextBuild")
+            defer { interval.end() }
             let snapshot = buildWatchStateSnapshot()
             return WatchStateContextBuilder.build(from: snapshot)
         }
