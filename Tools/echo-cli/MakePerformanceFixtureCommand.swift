@@ -83,7 +83,7 @@
                     arguments: [runtimePDF.absoluteString])
             }
             // Package one complete SQLite file, including the writes made in WAL mode.
-            try database.writer.writeWithoutTransaction { db in
+            try await database.writer.writeWithoutTransaction { db in
                 try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
             }
         }
