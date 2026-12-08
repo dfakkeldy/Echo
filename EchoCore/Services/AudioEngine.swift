@@ -873,7 +873,9 @@ final class AudioEngine {
         // tracking, while halving the view-tree re-evaluation cost vs. the old 4 Hz.
         timeTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
+            let interval = Signposts.begin(Signposts.player, "Player.Tick")
             Task { @MainActor in
+                defer { interval.end() }
                 self.updateCurrentTime()
             }
         }

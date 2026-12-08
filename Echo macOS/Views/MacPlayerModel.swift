@@ -289,7 +289,9 @@ final class MacPlayerModel {
         guard !didStartLastFileRestore else { return }
         didStartLastFileRestore = true
 
+        let interval = Signposts.begin(Signposts.launch, "Launch.RestoreSelection")
         Task { [weak self] in
+            defer { interval.end() }
             let data = await Task.detached(priority: .utility) {
                 Self.lastFileBookmarkData()
             }.value
@@ -436,7 +438,9 @@ final class MacPlayerModel {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
             [weak self] _ in
             guard let self = self else { return }
+            let tick = Signposts.begin(Signposts.player, "Player.Tick")
             Task { @MainActor [weak self] in
+                defer { tick.end() }
                 guard let self, let player = self.player,
                     player.currentItem.map(ObjectIdentifier.init) == itemID
                 else { return }
@@ -1527,6 +1531,23 @@ final class MacPlayerModel {
         }
     }
 
+    func markPassage(database: DatabaseService) {
+        guard let audiobookID = self.audiobookID, hasMedia else { return }
+        let interval = Signposts.begin(Signposts.capture, "Capture.result")
+        let result = CaptureResult.persist(isSaving: database.dbPath != ":memory:") {
+            _ = try MarkedPassageDAO(db: database.writer).insert(
+                audiobookID: audiobookID,
+                mediaTimestamp: currentTime,
+                endTimestamp: nil,
+                transcriptSnippet: nil,
+                note: nil
+            )
+        }
+        interval.end()
+        if case .failed = result {
+            MacCaptureFeedback.present(result, context: .screenOn, earcon: { _ in }, capsule: { _ in })
+        }
+    }
     // MARK: Bookmarks (shared BookmarkStore)
 
     @discardableResult

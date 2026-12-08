@@ -131,7 +131,7 @@ final class PlaybackProgressPresenter {
             state.progressFraction = 0
             state.progressText = "--:--"
             state.elapsedText = "--:--"
-            state.durationText = "--:--"
+            if state.durationText != "--:--" { state.durationText = "--:--" }
             return
         }
 
@@ -180,7 +180,8 @@ final class PlaybackProgressPresenter {
                     state.progressText = "-\(NowPlayingController.formatTime(remaining))"
                     state.elapsedText = NowPlayingController.formatTime(
                         max(0, chapterElapsed) / speed)
-                    state.durationText = NowPlayingController.formatTime(chapterDuration / speed)
+                    let durationText = NowPlayingController.formatTime(chapterDuration / speed)
+                    if state.durationText != durationText { state.durationText = durationText }
                     if shouldPublish { onSyncToWatch?() }
                     return
                 }
@@ -193,7 +194,7 @@ final class PlaybackProgressPresenter {
             state.progressFraction = 0
             state.progressText = "--:--"
             state.elapsedText = "--:--"
-            state.durationText = "--:--"
+            if state.durationText != "--:--" { state.durationText = "--:--" }
             return
         }
 
@@ -206,7 +207,8 @@ final class PlaybackProgressPresenter {
         let remaining = max(0, duration - elapsed) / speed
         state.progressText = "-\(NowPlayingController.formatTime(remaining))"
         state.elapsedText = NowPlayingController.formatTime(max(0, elapsed) / speed)
-        state.durationText = NowPlayingController.formatTime(duration / speed)
+        let durationText = NowPlayingController.formatTime(duration / speed)
+        if state.durationText != durationText { state.durationText = durationText }
         if shouldPublish { onSyncToWatch?() }
     }
 }

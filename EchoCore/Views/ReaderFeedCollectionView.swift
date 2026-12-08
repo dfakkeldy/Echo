@@ -39,6 +39,7 @@ struct ReaderFeedCollectionView: UIViewRepresentable {
     var viewportAnchor: ReaderViewportAnchor?
     var viewportPublicationContext: ReaderViewportPublicationContext
     var onViewportAnchorCaptured: ((ReaderViewportPublication) -> Void)?
+    var onParagraphVisible: (() -> Void)? = nil
     var reduceMotion = false
     var onReturnTargetResolved: ((Bool) -> Void)?
     @Binding var topPartTitle: String?
@@ -106,6 +107,7 @@ struct ReaderFeedCollectionView: UIViewRepresentable {
             topSectionTitle: $topSectionTitle,
             topChapterThemeColor: $topChapterThemeColor
         )
+        coordinator.onParagraphVisible = onParagraphVisible
         coordinator.reduceMotion = reduceMotion
         coordinator.onReturnTargetResolved = onReturnTargetResolved
         return coordinator
@@ -187,6 +189,7 @@ struct ReaderFeedCollectionView: UIViewRepresentable {
         context.coordinator.viewportAnchor = viewportAnchor
         context.coordinator.viewportPublicationContext = viewportPublicationContext
         context.coordinator.onViewportAnchorCaptured = onViewportAnchorCaptured
+        context.coordinator.onParagraphVisible = onParagraphVisible
         context.coordinator.reduceMotion = reduceMotion
         context.coordinator.onReturnTargetResolved = onReturnTargetResolved
         context.coordinator.onChapterHeaderContextMenu = onChapterHeaderContextMenu
@@ -374,6 +377,16 @@ struct ReaderFeedCollectionView: UIViewRepresentable {
         var viewportAnchor: ReaderViewportAnchor?
         var viewportPublicationContext: ReaderViewportPublicationContext
         var onViewportAnchorCaptured: ((ReaderViewportPublication) -> Void)?
+        var onParagraphVisible: (() -> Void)?
+
+        func collectionView(
+            _ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
+            forItemAt indexPath: IndexPath
+        ) {
+            guard cell is ParagraphCardCell, let onParagraphVisible else { return }
+            self.onParagraphVisible = nil
+            Task { @MainActor in onParagraphVisible() }
+        }
         var reduceMotion = false
         var onReturnTargetResolved: ((Bool) -> Void)?
         private(set) var scrollGeneration: UInt = 0

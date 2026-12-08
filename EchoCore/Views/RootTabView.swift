@@ -786,7 +786,9 @@ struct RootTabView: View {
         let feedback = DockStatusFeedback(result: result)
         dockStatusFeedbackTask?.cancel()
         dockStatusFeedback = feedback
-        UIAccessibility.post(notification: .announcement, argument: feedback.message)
+        if result != .notSaving {
+            UIAccessibility.post(notification: .announcement, argument: feedback.message)
+        }
         dockStatusFeedbackTask = Task { @MainActor in
             do {
                 try await Task.sleep(for: .seconds(1.5))

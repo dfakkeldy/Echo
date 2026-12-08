@@ -506,21 +506,8 @@ struct MacTriPaneView: View {
 
     // MARK: - Mark Passage
 
-    /// Inserts a marked passage at the current playback time via the shared
-    /// DatabaseService. Mirrors Echo_macOSApp.markPassage so the More menu can
-    /// mark without routing through a menu-command notification.
     private var onMarkPassage: () -> Void {
-        {
-            guard let audiobookID = player.audiobookID, player.hasMedia else { return }
-            let dao = MarkedPassageDAO(db: dbService.writer)
-            _ = try? dao.insert(
-                audiobookID: audiobookID,
-                mediaTimestamp: player.currentTime,
-                endTimestamp: nil,
-                transcriptSnippet: nil,
-                note: nil
-            )
-        }
+        { player.markPassage(database: dbService) }
     }
 
     // MARK: - Transcript-QA Toolbar

@@ -10,8 +10,9 @@ import OSLog
 final class MetricKitDiagnosticsController: NSObject {
     static let shared = MetricKitDiagnosticsController()
 
-    private let archive: MetricKitDiagnosticsArchive
-    private let logger = Logger(category: "MetricKitDiagnostics")
+    private nonisolated let archive: MetricKitDiagnosticsArchive
+    private nonisolated let logger = Logger(category: "MetricKitDiagnostics")
+    private nonisolated static let archiveQueue = DispatchQueue(label: "com.echo.metrickit-archive", qos: .utility)
     private var isStarted = false
 
     init(archive: MetricKitDiagnosticsArchive? = nil) {
@@ -24,7 +25,8 @@ final class MetricKitDiagnosticsController: NSObject {
 
         #if canImport(MetricKit)
             MXMetricManager.shared.add(self)
-            storeDiagnosticPayloads(MXMetricManager.shared.pastDiagnosticPayloads)
+            didReceive(MXMetricManager.shared.pastDiagnosticPayloads)
+            didReceive(MXMetricManager.shared.pastPayloads)
         #endif
     }
 
@@ -45,20 +47,6 @@ final class MetricKitDiagnosticsController: NSObject {
         #endif
     }
 
-    func storePayloadData(_ payloads: [Data], receivedAt: Date = Date()) {
-        do {
-            let urls = try archive.storeDiagnosticPayloads(payloads, receivedAt: receivedAt)
-            if !urls.isEmpty {
-                logger.info(
-                    "Archived \(urls.count, privacy: .public) MetricKit diagnostic payload(s).")
-            }
-        } catch {
-            logger.error(
-                "MetricKit diagnostic archive failed: \(error.localizedDescription, privacy: .public)"
-            )
-        }
-    }
-
     private static func defaultArchive() -> MetricKitDiagnosticsArchive {
         MetricKitDiagnosticsArchive(
             directory: FileLocations.applicationSupportDirectory
@@ -69,25 +57,38 @@ final class MetricKitDiagnosticsController: NSObject {
 }
 
 #if canImport(MetricKit)
-    nonisolated private struct MetricDiagnosticPayloadBatch: @unchecked Sendable {
-        let payloads: [MXDiagnosticPayload]
+    // MetricKit payloads are immutable after delivery. Keep the conversion to JSON
+    // on the same utility queue as the writes, including replay at subscription.
+    nonisolated private struct MetricKitBatch<Payload>: @unchecked Sendable {
+        let payloads: [Payload]
     }
 
     extension MetricKitDiagnosticsController: MXMetricManagerSubscriber {
         nonisolated func didReceive(_ payloads: [MXDiagnosticPayload]) {
-            let batch = MetricDiagnosticPayloadBatch(payloads: payloads)
-            Task { @MainActor [weak self, batch] in
-                self?.storeDiagnosticPayloads(batch.payloads)
+            enqueue(payloads, kind: .diagnostic) {
+                .init(data: $0.jsonRepresentation(), start: $0.timeStampBegin, end: $0.timeStampEnd)
             }
         }
 
         nonisolated func didReceive(_ payloads: [MXMetricPayload]) {
-            // The v1.0 crash-free gate needs diagnostics, while App Store Connect
-            // remains the source of aggregate crash-free session percentages.
+            enqueue(payloads, kind: .metric) {
+                .init(data: $0.jsonRepresentation(), start: $0.timeStampBegin, end: $0.timeStampEnd)
+            }
         }
 
-        private func storeDiagnosticPayloads(_ payloads: [MXDiagnosticPayload]) {
-            storePayloadData(payloads.map { Data($0.jsonRepresentation()) })
+        private nonisolated func enqueue<Payload>(
+            _ payloads: [Payload], kind: MetricKitDiagnosticsArchive.Kind,
+            encode: @escaping @Sendable (Payload) -> MetricKitDiagnosticsArchive.Payload
+        ) {
+            guard !payloads.isEmpty else { return }
+            let batch = MetricKitBatch(payloads: payloads)
+            Self.archiveQueue.async { [archive, logger] in
+                do {
+                    _ = try archive.store(batch.payloads.map(encode), kind: kind)
+                } catch {
+                    logger.error("MetricKit archive failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
     }
 #endif

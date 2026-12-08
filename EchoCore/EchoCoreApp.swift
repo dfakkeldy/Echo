@@ -33,7 +33,10 @@ struct EchoCoreApp: App {
     /// buttons already push the other way via `NotificationCenter`.
     @MainActor static weak var playerModel: PlayerModel?
 
+    @State private var launchInterval: Signposts.Interval?
+
     init() {
+        _launchInterval = State(initialValue: Signposts.begin(Signposts.launch, "Launch.AppInit"))
         DatabaseLifecycleCoordinator.shared.start()
         #if DEBUG && targetEnvironment(simulator)
             MockMediaProvider.seedSampleMediaIfNeeded()
@@ -58,7 +61,6 @@ struct EchoCoreApp: App {
         _freeTierGate = State(wrappedValue: initialFreeTierGate)
         Self.playerModel = initialModel
 
-        MetricKitDiagnosticsController.shared.start()
         WatchInboxRelay.shared.start()
     }
 
@@ -78,6 +80,11 @@ struct EchoCoreApp: App {
                 }
             }
             .task { await openDatabaseIfNeeded() }
+            .onAppear {
+                launchInterval?.end()
+                launchInterval = nil
+            }
+            .task { MetricKitDiagnosticsController.shared.start() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { WatchInboxRelay.shared.start() }
             }
@@ -118,8 +125,13 @@ struct EchoCoreApp: App {
         defer { isOpeningDatabase = false }
         while !Task.isCancelled {
             do {
+                #if PERF_FIXTURES
+                    let fixture = try PerformanceFixtures.stagedDatabase()
+                #else
+                    let fixture: URL? = nil
+                #endif
                 let database = try await DatabaseService.openForLaunch(
-                    protection: DatabaseService.workProtection)
+                    databaseURL: fixture, protection: DatabaseService.workProtection)
                 installDatabase(database)
                 databaseError = nil
                 return

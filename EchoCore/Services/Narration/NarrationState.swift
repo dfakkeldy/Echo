@@ -15,7 +15,13 @@ final class NarrationState {
         case failed
     }
 
-    private(set) var snapshot = NarrationStatusSnapshot()
+    private(set) var snapshot = NarrationStatusSnapshot() {
+        didSet {
+            let running = Self.isRunning(snapshot.render)
+            if isRunning != running { isRunning = running }
+        }
+    }
+    private(set) var isRunning = false
     private(set) var events: [NarrationEvent] = []
     private(set) var hasSession = false
 
@@ -43,8 +49,8 @@ final class NarrationState {
         }
     }
 
-    var isRunning: Bool {
-        switch snapshot.render {
+    private static func isRunning(_ render: NarrationRenderActivity) -> Bool {
+        switch render {
         case .planning, .checkingModel, .downloadingModel, .validatingModel, .loadingModel,
              .rendering, .heldByBackpressure:
             return true
