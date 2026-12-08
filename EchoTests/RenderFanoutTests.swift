@@ -49,9 +49,9 @@ struct RenderFanoutTests {
         presenter.updateProgress()
 
         let changes = Counter()
-        changes.track {
-            _ = state.currentTitle
-            _ = state.durationText
+        changes.track { [weak state] in
+            _ = state?.currentTitle
+            _ = state?.durationText
         }
         for tick in 1...20 {
             audio.seek(to: Double(tick) / 2, completion: nil)
@@ -68,7 +68,7 @@ struct RenderFanoutTests {
             let reader = ReaderFeedViewModel(
                 audiobookID: "perf-book", db: database.writer, playlistFolderURL: nil)
             let changes = Counter()
-            changes.track { _ = reader.sections }
+            changes.track { [weak reader] in _ = reader?.displaySections }
             reader.reload()
             #expect(changes.value == 1)
             #expect(reader.sections.flatMap(\.items).count >= PerformanceFixtures.blocks)
@@ -82,7 +82,7 @@ struct RenderFanoutTests {
         state.transitionRender(to: .planning, event: nil)
         let timestamp = Date(timeIntervalSince1970: 0)
         let changes = Counter()
-        changes.track { _ = state.isRunning }
+        changes.track { [weak state] in _ = state?.isRunning }
         for block in 1...20 {
             state.transitionRender(
                 to: .rendering(
