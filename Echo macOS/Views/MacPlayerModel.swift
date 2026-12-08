@@ -1371,7 +1371,7 @@ final class MacPlayerModel {
         case user, checkpoint, remote, automatic
     }
 
-    func seek(to seconds: Double, source: SeekSource = .user, completion: (() -> Void)? = nil) {
+    func seek(to seconds: Double, source: SeekSource = .user) {
         guard let player, seconds.isFinite, seconds >= 0,
             source != .automatic || !absRestorePending
         else { return }
@@ -1396,7 +1396,7 @@ final class MacPlayerModel {
                     if source != .checkpoint { self.persistResumeState() }
                     if source == .user { self.maybePushABSProgress() }
                 }
-                completion?()
+                if source == .checkpoint { self.reconcileABSProgressOnLoad() }
             }
         }
     }
@@ -1439,9 +1439,7 @@ final class MacPlayerModel {
 
         let knownDuration = duration > 0 ? duration : nil
         let position = checkpoint.clampedPosition(duration: knownDuration)
-        seek(to: position, source: .checkpoint) { [weak self] in
-            self?.reconcileABSProgressOnLoad()
-        }
+        seek(to: position, source: .checkpoint)
     }
 
     private func loadResumeState() -> MacPlaybackResumeState? {
