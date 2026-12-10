@@ -4,6 +4,13 @@ All notable changes to Echo: Audiobook Study Player.
 
 ## [Unreleased]
 
+- Audiobookshelf progress now pushes immediately on pause on iPhone and iPad,
+  wraps iOS background pushes in a background task, and persists pending
+  per-book updates in a durable queue on iPhone, iPad, and Mac. Offline or
+  failed pushes retry on checkpoints, relaunch, and foreground return,
+  reconciling against newer server progress before sending, and signing out
+  cancels and discards pending updates for that account.
+
 - Playback progress on iPhone and iPad now checkpoints periodically (every 15
   seconds of wall or listening time, after seeks longer than 5 seconds, and on
   chapter, track, pause, interruption, audio-route, background, or book

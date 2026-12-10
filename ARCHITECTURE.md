@@ -144,6 +144,7 @@ Services/Audiobookshelf/ABSEndpoints.swift
 Services/Audiobookshelf/ABSImportProgress.swift
 Services/Audiobookshelf/ABSImportService.swift
 Services/Audiobookshelf/ABSModels.swift
+Services/Audiobookshelf/ABSPendingProgressStore.swift
 Services/Audiobookshelf/ABSProgressReconciler.swift
 Services/Audiobookshelf/ABSProgressSync.swift
 Services/Audiobookshelf/ABSServerConnectionIdentity.swift
@@ -1492,7 +1493,7 @@ Echo remains single-book-at-a-time: `PlayerModel` holds one `folderURL` and open
 
 Design specs: `docs/superpowers/specs/2026-06-26-local-library-design.md` and `docs/superpowers/specs/2026-07-10-library-edition-unification-design.md`; implementation plans: `docs/superpowers/plans/2026-06-27-local-library-implementation.md`, `docs/superpowers/plans/2026-06-27-local-library-ui-m3.md`, and `docs/superpowers/plans/2026-06-27-local-library-ui-m4.md`.
 
-### Audiobookshelf Library, Browse, Import + Progress Sync (updated August 2026)
+### Audiobookshelf Library, Browse, Import + Progress Sync (updated December 2026)
 
 Audiobookshelf (ABS) is a self-hosted library source, not a streaming engine. Echo downloads an ABS item into `Application Support/ABSLibrary/<remoteItemID>/`, stamps provenance on the `audiobook` row, and then hands that local folder to the normal import/playback/alignment pipeline so EPUB sync, phrase search, flashcards, narration QA, and exports keep using the same code paths as local books.
 
@@ -1506,7 +1507,7 @@ Audiobookshelf (ABS) is a self-hosted library source, not a streaming engine. Ec
 - **Added / Not Added provenance** comes from an `audiobook` row matching both the active `server_id` and `remote_item_id` whose managed folder still contains usable root-level content. Orphaned rows, missing folders, and cover-only or nested-only folders are not Added. Successful imports update the shared projection immediately; under **Not Added to Echo**, the new book disappears from the exact result without a server reload.
 - **iOS ABS UI** (`ABSConnectionsSettingsView`, `ABSBrowseView`, `PlayerModel+Audiobookshelf`) owns connect/disconnect and active-service caching, then renders the shared model's library, Sort, searchable Filters, Not Added, result-count, paging, and retained progress/failure/Added detail. Success stays visible until the user explicitly chooses **Open in Echo**.
 - **macOS ABS UI** (`MacAudiobookshelfView`, `MacAudiobookshelfBrowseView`, `MacPlayerModel+Audiobookshelf`) uses the same shared model and terminology in a native split browser while retaining saved-server switching and trust ownership in the connection view model. Explicit **Open in Echo** hands the verified local folder to `onPlay`; the long-lived `MacPlayerModel` keeps its own cached service so progress sync continues after the sheet closes. Mac progress sync currently uses the active track's `currentTime`/`duration` because macOS does not yet have the iOS multi-m4b book-time axis.
-- **Progress policy** (`ABSProgressSync`, `ABSProgressReconciler`) is ABS-authoritative last-write-wins: pushes are throttled while playing, load-time reconcile either seeks local playback to remote time or pushes newer local progress, and local sidecars remain an offline cache.
+- **Progress policy** (`ABSProgressSync`, `ABSProgressReconciler`, `ABSPendingProgressStore`, `ABSProgressPushCoordinator`) is ABS-authoritative last-write-wins gated by trusted-playhead and load-identity checks: pushes are throttled during playback, forced on pause, and wrapped in an iOS `beginBackgroundTask` when backgrounding. Pending updates persist atomically per `(serverID, account, itemID)` in `Application Support/Echo/abs-pending-progress.json` with a monotonic sequence number and drain serially per item, coalescing rapid writes and retrying on committed checkpoints, launch, and foreground return. Failed or uncertain sends reconcile against remote timestamps via `ABSProgressReconciler` before pushing so newer server progress wins, load-time reconcile either seeks local playback to remote time or pushes newer local progress, sign-out synchronously cancels and drains in-flight sends before discarding that account's pending records, and local sidecars remain an offline cache.
 
 **Schema:** V23 adds `audiobook.source_type`, `server_id`, `remote_item_id`, and `topics_json` to preserve ABS provenance. V31 adds `abs_server.is_active` for multi-saved-server selection. Streaming and fully resumable background downloads remain deferred; the current design intentionally keeps ABS books local-first.
 
