@@ -309,6 +309,38 @@ struct MacTerminationCoordinatorTests {
         signal.finish()
     }
 
+    // MARK: - Quit flush policy
+
+    @Test func playingBookIsSavedAndPushedAtQuit() {
+        let plan = MacQuitFlushPolicy.plan(
+            wasPlaying: true, trustedPosition: 120, lastPersistedPosition: 120)
+        #expect(plan == MacQuitFlushPolicy.Plan(saveCheckpoint: true, pushProgress: true))
+    }
+
+    @Test func idlePausedBookWritesNothingAtQuit() {
+        // Paused at the restored or last pushed position: re-saving it would
+        // stamp it as new and rewind progress made on another device.
+        #expect(
+            MacQuitFlushPolicy.plan(
+                wasPlaying: false, trustedPosition: 3_600, lastPersistedPosition: 3_600.2)
+                == MacQuitFlushPolicy.Plan(saveCheckpoint: false, pushProgress: false))
+        // No durable write known, or no trusted position: nothing to send.
+        #expect(
+            MacQuitFlushPolicy.plan(
+                wasPlaying: false, trustedPosition: 3_600, lastPersistedPosition: nil)
+                == MacQuitFlushPolicy.Plan(saveCheckpoint: false, pushProgress: false))
+        #expect(
+            MacQuitFlushPolicy.plan(
+                wasPlaying: false, trustedPosition: nil, lastPersistedPosition: 10)
+                == MacQuitFlushPolicy.Plan(saveCheckpoint: false, pushProgress: false))
+    }
+
+    @Test func pausedSeekTheThrottleHeldBackIsPushedAtQuit() {
+        let plan = MacQuitFlushPolicy.plan(
+            wasPlaying: false, trustedPosition: 900, lastPersistedPosition: 600)
+        #expect(plan == MacQuitFlushPolicy.Plan(saveCheckpoint: false, pushProgress: true))
+    }
+
     // MARK: - Mac wiring (source text)
 
     @Test func appDelegateRoutesQuitThroughTheCoordinator() throws {
@@ -335,12 +367,22 @@ struct MacTerminationCoordinatorTests {
         let push = try #require(body.range(of: "return { _ = await coordinator.flush(key: key) }"))
         #expect(checkpoint.lowerBound < record.lowerBound)
         #expect(record.lowerBound < push.lowerBound)
+        // Only what the policy asks for is written: an idle paused book keeps
+        // its saved timestamps.
+        let wasPlaying = try #require(body.range(of: "let wasPlaying = isPlaying"))
+        let pause = try #require(body.range(of: "player.pause()"))
+        #expect(wasPlaying.lowerBound < pause.lowerBound)
+        #expect(body.contains("if plan.saveCheckpoint, !absRestorePending {"))
+        #expect(
+            body.contains(
+                "guard plan.pushProgress, let key = persistPendingABSProgress(force: true) else {"))
 
         let abs = try MacSource.read("Views/MacPlayerModel+Audiobookshelf.swift")
         #expect(
             abs.contains("func persistPendingABSProgress(force: Bool) -> ABSPendingProgressKey?"))
         #expect(
             abs.contains("guard let key = persistPendingABSProgress(force: force) else { return }"))
+        #expect(abs.contains("absLastPersistedPosition = current"))
     }
 
     @Test func pausedReaderKeepsTheBlockHighlighted() throws {

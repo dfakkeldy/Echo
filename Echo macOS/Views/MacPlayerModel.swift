@@ -285,6 +285,10 @@ final class MacPlayerModel {
     @ObservationIgnored var absSyncBookAccount: String?
     @ObservationIgnored var absSyncRemoteItemID: String?
     @ObservationIgnored var absLastPushAt: TimeInterval?
+    /// The position of the last durable progress write: a pending record, a
+    /// restored checkpoint or the server's progress. `MacQuitFlushPolicy` uses
+    /// it to tell a paused book that moved from one that did not.
+    @ObservationIgnored var absLastPersistedPosition: Double?
     @ObservationIgnored var absPendingProgressStore: ABSPendingProgressStore = .shared
     @ObservationIgnored var absProgressPushCoordinator: ABSProgressPushCoordinator?
 
@@ -1231,19 +1235,26 @@ final class MacPlayerModel {
     ///   `retryPendingABSProgressIfNeeded()`.
     func prepareForTermination() -> MacTerminationCoordinator.Push? {
         guard let player else { return nil }
+        let wasPlaying = isPlaying
         player.pause()
         isPlaying = false
+        // A paused book is already saved; see `MacQuitFlushPolicy`.
+        let plan = MacQuitFlushPolicy.plan(
+            wasPlaying: wasPlaying, trustedPosition: trustedABSPosition,
+            lastPersistedPosition: absLastPersistedPosition)
         // While a seek is in flight (for example the launch's checkpoint
         // restore), `currentTime` still holds the pre-seek value, often 0. Keep
         // the last completed checkpoint instead of overwriting it with that.
-        if !absRestorePending {
+        if plan.saveCheckpoint, !absRestorePending {
             // The periodic observer updates `currentTime` every 0.5 s; save the
             // exact position the pause just froze.
             let paused = player.currentTime().seconds
             if paused.isFinite, paused >= 0 { currentTime = paused }
             persistResumeState()
         }
-        guard let key = persistPendingABSProgress(force: true) else { return nil }
+        guard plan.pushProgress, let key = persistPendingABSProgress(force: true) else {
+            return nil
+        }
         let coordinator = ensureABSProgressPushCoordinator()
         return { _ = await coordinator.flush(key: key) }
     }
@@ -1432,6 +1443,12 @@ final class MacPlayerModel {
                     self.currentTime = position.isFinite ? position : seconds
                     if source != .automatic || previousTrust.isTrusted {
                         self.absProgressTrust.acceptPosition()
+                    }
+                    // A restored position is already durable (the checkpoint, or
+                    // the server's own progress), so an idle quit has nothing
+                    // new to push for it.
+                    if source == .checkpoint || source == .remote {
+                        self.absLastPersistedPosition = self.currentTime
                     }
                     self.refreshCurrentChapter()
                     self.updateNowPlayingElapsed()

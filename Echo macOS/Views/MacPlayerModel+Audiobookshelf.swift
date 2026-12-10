@@ -81,6 +81,7 @@ extension MacPlayerModel {
     /// Call on every book load.
     func refreshABSSyncIdentity() {
         absLastPushAt = nil
+        absLastPersistedPosition = nil
         absSyncBookServerID = nil
         absSyncBookAccount = nil
         guard let db = dbService,
@@ -241,6 +242,7 @@ extension MacPlayerModel {
                 isFinished: finished,
                 updatedAtMs: now * 1000)
         else { return nil }
+        absLastPersistedPosition = current
         return key
     }
 
