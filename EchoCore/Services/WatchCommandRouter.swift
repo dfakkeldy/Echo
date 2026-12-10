@@ -282,11 +282,16 @@ final class WatchCommandRouter {
     }
 
     /// The first candidate that reduces to a plain file name, or nil.
+    ///
+    /// Splits on `/` as a string. `URL(fileURLWithPath:)` would resolve a
+    /// relative name such as `..` against the working directory and hand back
+    /// a real directory's name.
     private static func safeMemoFileName(_ candidates: String?...) -> String? {
         candidates.lazy
-            .compactMap { $0 }
-            .filter { !$0.isEmpty }
-            .map { URL(fileURLWithPath: $0).lastPathComponent }
+            .compactMap { candidate -> String? in
+                guard let last = candidate?.split(separator: "/").last else { return nil }
+                return String(last)
+            }
             .first(where: WatchReceivedFileStore.isSafeFileName)
     }
 

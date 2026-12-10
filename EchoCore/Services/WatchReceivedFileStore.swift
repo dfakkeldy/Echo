@@ -132,8 +132,10 @@ nonisolated struct WatchReceivedFileStore: Sendable {
             let envelopeURL = directory.appendingPathComponent(name)
             // Never follow a path out of the store, whatever the envelope says.
             guard let data = try? Data(contentsOf: envelopeURL),
+                // `.init()`: the echo-cli target imports `ReadOptions` as
+                // `Int`, the app targets as an option set.
                 let plist = try? PropertyListSerialization.propertyList(
-                    from: data, format: nil) as? [String: Any],
+                    from: data, options: .init(), format: nil) as? [String: Any],
                 let captureID = plist["captureID"] as? String,
                 UUID(uuidString: captureID) != nil,
                 let stagedFileName = plist["stagedFileName"] as? String,
