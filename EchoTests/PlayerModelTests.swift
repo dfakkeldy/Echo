@@ -278,6 +278,89 @@ struct PlayerModelTests {
         #expect(saved.last?.offset == 0.0)
     }
 
+    @Test func pauseForcesABSPushAndBackgroundPersistsInsideBackgroundTask() async throws {
+        let storeURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("echo-c3-player-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("pending.json")
+        defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
+
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 60)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        let db = try DatabaseService(inMemory: ())
+        let server = ABSServerRecord(
+            id: "srv-c3",
+            baseURL: "https://abs.example.test",
+            username: "dan",
+            defaultLibraryId: "lib-1",
+            addedAt: "2026-12-09T00:00:00Z",
+            isActive: true)
+        try ABSServerDAO(db: db.writer).upsertAndSetActive(server)
+
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        model.databaseService = db
+        model.absPendingProgressStore = ABSPendingProgressStore(fileURL: storeURL)
+
+        actor PatchLog {
+            var times: [Double] = []
+            func record(_ t: Double) { times.append(t) }
+        }
+        let patchLog = PatchLog()
+        model.absProgressPushCoordinator = ABSProgressPushCoordinator(
+            store: model.absPendingProgressStore,
+            sendPatch: { record in await patchLog.record(record.currentTime) })
+
+        let book = audioURL.appendingPathExtension("abs-c3-book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.state.durationSeconds = 60
+        model.absSyncRemoteItemID = "remote-c3"
+        model.absSyncBookServerID = server.id
+        model.absSyncBookAccount = server.username
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 22.0).get()
+        model.state.absRestoreComplete = true
+        model.state.absProgressTrust.acceptPosition()
+        model.seedResumeCheckpointBaseline(position: 0)
+
+        let key = ABSPendingProgressKey(
+            serverID: server.id, account: server.username, itemID: "remote-c3")
+
+        // C-3a: pause() sets isPlaying = false BEFORE coordinator_saveProgress, yet must still push.
+        model.pause()
+        #expect(model.isPlaying == false)
+        _ = await model.absProgressPushCoordinator?.flush(key: key)
+        #expect(await patchLog.times == [22.0])
+
+        // C-3b: persistCurrentState() wraps the background push in beginBackgroundTask / endBackgroundTask.
+        nonisolated final class BGTaskLog: @unchecked Sendable {
+            var startedNames: [String] = []
+            var endedIDs: [UIBackgroundTaskIdentifier] = []
+        }
+        let bgLog = BGTaskLog()
+        let fakeID = UIBackgroundTaskIdentifier(rawValue: 777)
+        model.absBackgroundTaskStarter = { name, _ in
+            bgLog.startedNames.append(name)
+            return fakeID
+        }
+        model.absBackgroundTaskEnder = { id in
+            bgLog.endedIDs.append(id)
+        }
+
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 44.0).get()
+        model.persistCurrentState()
+        _ = await model.absProgressPushCoordinator?.flush(key: key)
+        // Give the MainActor defer task a turn to end the background task.
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(bgLog.startedNames == ["ABS progress sync"])
+        #expect(bgLog.endedIDs == [fakeID])
+        #expect(await patchLog.times == [22.0, 44.0])
+    }
+
     @Test("Selecting one MP3 from a folder resolves the whole sibling playlist")
     func selectedMP3ExpandsToSiblingPlaylist() throws {
         let folder = FileManager.default.temporaryDirectory

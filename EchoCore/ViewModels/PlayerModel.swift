@@ -78,12 +78,22 @@ final class PlayerModel {
     @ObservationIgnored var absService: AudiobookshelfService?
     /// Server ID of the currently cached `absService`, used to detect stale caches.
     @ObservationIgnored var absServiceServerID: String?
+    /// Cached per-server services so multi-server pending progress retries reuse warm tokens
+    /// without invalidating the active server's session.
+    @ObservationIgnored var absServiceCacheByServerID: [String: AudiobookshelfService] = [:]
     /// Remote item ID of the currently loaded ABS book. nil = not ABS-sourced.
     /// Cached so the hot save path is a cheap nil-check, not a DB hit every tick.
     @ObservationIgnored var absSyncBookServerID: String?
+    @ObservationIgnored var absSyncBookAccount: String?
     @ObservationIgnored var absSyncRemoteItemID: String? = nil
-    /// Epoch-seconds timestamp of the last successful ABS progress push.
+    /// Epoch-seconds timestamp of the last enqueued ABS progress push.
     @ObservationIgnored var absLastPushAt: TimeInterval? = nil
+    /// Durable store + per-item serial coordinator for ABS progress pushes (C-3b).
+    @ObservationIgnored var absPendingProgressStore: ABSPendingProgressStore = .shared
+    @ObservationIgnored var absProgressPushCoordinator: ABSProgressPushCoordinator?
+    @ObservationIgnored var absBackgroundTaskStarter:
+        ((String, @escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier)?
+    @ObservationIgnored var absBackgroundTaskEnder: ((UIBackgroundTaskIdentifier) -> Void)?
     /// User-visible warning when local ABS disconnect succeeds but server-side revoke fails.
     var absRemoteSignOutWarning: String?
 
@@ -880,6 +890,7 @@ final class PlayerModel {
             configureStudyCheckpoint()
             if let db = newValue {
                 sessionRecorder = PlaybackSessionRecorder(writer: db.writer, database: db)
+                retryPendingABSProgressIfNeeded()
             } else {
                 sessionRecorder = nil
             }
@@ -1333,7 +1344,9 @@ final class PlayerModel {
                 folderURL: self.persistenceFolderURL,
                 reason: .pause,
                 synchronous: true)
-            self.maybePushABSProgress()
+            // C-3a: pause() sets isPlaying = false before saving, so force the push
+            // (gated by C-4a's canSaveABSCheckpoint / canPushABSPosition guards).
+            self.maybePushABSProgress(force: true)
         }
         playbackController.coordinator_stopSecurityScope = { [weak self] in
             self?.resumeCheckpointWriter.flush()
@@ -1519,7 +1532,7 @@ final class PlayerModel {
                 reason: .background,
                 synchronous: true)
             persistence.savePauseTimestamp(state.pauseTimestamp, for: bookURL.absoluteString)
-            maybePushABSProgress(force: true)
+            pushABSProgressInBackground()
         }
     }
 
@@ -1539,6 +1552,12 @@ final class PlayerModel {
             if let pauseBackgroundTask {
                 DatabaseLifecycleCoordinator.shared.endOperation(pauseBackgroundTask)
             }
+            for service in absServiceCacheByServerID.values {
+                service.invalidate()
+            }
+            absServiceCacheByServerID.removeAll()
+            absService?.invalidate()
+            absService = nil
             stopAllSecurityScope()
             // Stop the opt-in continuous-alignment service: its 15s repeating
             // timer and WhisperKit task would otherwise keep running untethered

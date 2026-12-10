@@ -3,13 +3,33 @@ import Foundation
 
 /// Pure last-write-wins conflict resolution between local playback progress and ABS's.
 /// Timestamps are epoch ms. ABS is authoritative on a tie / when there is no local stamp.
-enum ABSProgressDecision: Equatable {
+nonisolated enum ABSProgressDecision: Equatable, Sendable {
     case seekLocalTo(Double)  // remote newer & meaningfully different — move the local playhead
     case pushLocal  // local newer (or no remote) — push local to ABS
     case noop  // already in sync
 }
 
-enum ABSProgressReconciler {
+/// Minimal Sendable snapshot of remote ABS progress used for off-main reconciliation.
+nonisolated struct ABSRemoteProgressSnapshot: Equatable, Sendable {
+    let currentTime: Double?
+    let updatedAtMs: Double?
+}
+
+nonisolated enum ABSProgressReconciler {
+    /// Combines the current local position/timestamp with any durable pending ABS record for
+    /// the same item so an unsent local checkpoint is not overshadowed by an older manifest stamp.
+    static func effectiveLocalProgress(
+        localTime: Double,
+        localUpdatedAt: Double?,
+        pending: ABSPendingProgressRecord?
+    ) -> (time: Double, updatedAt: Double?) {
+        guard let pending else { return (localTime, localUpdatedAt) }
+        if let localUpdatedAt, localUpdatedAt > pending.updatedAtMs {
+            return (localTime, localUpdatedAt)
+        }
+        return (pending.currentTime, pending.updatedAtMs)
+    }
+
     static func decideForLoad(
         requested: ABSProgressLoadIdentity, current: ABSProgressLoadIdentity?,
         localTime: Double, localUpdatedAt: Double?, localPositionTrusted: Bool,
