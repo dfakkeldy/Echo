@@ -133,7 +133,7 @@ nonisolated struct WatchReceivedFileStore: Sendable {
             // Never follow a path out of the store, whatever the envelope says.
             guard let data = try? Data(contentsOf: envelopeURL),
                 let plist = try? PropertyListSerialization.propertyList(
-                    from: data, options: [], format: nil) as? [String: Any],
+                    from: data, format: nil) as? [String: Any],
                 let captureID = plist["captureID"] as? String,
                 UUID(uuidString: captureID) != nil,
                 let stagedFileName = plist["stagedFileName"] as? String,
