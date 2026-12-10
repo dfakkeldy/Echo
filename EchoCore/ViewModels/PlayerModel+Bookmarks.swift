@@ -346,6 +346,11 @@
                         }
                     }
                     tasks.append(task)
+                } else if persistence.bookmarksMigratedToSQL(for: storageKey) {
+                    // SQL owns this book's bookmarks and never reads the legacy
+                    // store again, so merging there would lose the capture. Keep
+                    // it staged until the database installs and drains it.
+                    continue
                 } else {
                     do {
                         try mergePendingBookmarks(incoming, into: storageKey)

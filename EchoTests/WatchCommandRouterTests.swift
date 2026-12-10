@@ -465,6 +465,9 @@ struct WatchReceivedFileDrainTests {
         #expect(fixture.router(for: facade).drainReceivedFiles(from: relaunchedStore) == 1)
         #expect(facade.addedWatchBookmarkPayloads.count == 1)
         #expect(relaunchedStore.pendingEntries().isEmpty)
+        // The recovered memo still opens with its original audio.
+        let saved = fixture.memoDirectory.appendingPathComponent("watch-memo-1.m4a")
+        #expect(try Data(contentsOf: saved) == Data("voice".utf8))
     }
 
     @Test("a refused bookmark keeps the staged capture and retries it with the same id")
@@ -528,15 +531,22 @@ struct WatchReceivedFileDrainTests {
         defer { fixture.cleanUp() }
         let bookmarkID = UUID().uuidString
         try fixture.store.stage(
-            fileAt: try fixture.makeDelivery(named: "first.m4a"),
+            fileAt: try fixture.makeDelivery(named: "first.m4a", contents: "first"),
             metadata: voiceMetadata(bookmarkID: bookmarkID))
         try fixture.store.stage(
-            fileAt: try fixture.makeDelivery(named: "second.m4a"),
+            fileAt: try fixture.makeDelivery(named: "second.m4a", contents: "second"),
             metadata: voiceMetadata(bookmarkID: bookmarkID))
 
         let entries = fixture.store.pendingEntries()
         #expect(entries.count == 1)
         #expect(entries.first?.captureID == bookmarkID.uppercased())
+
+        // The envelope points at the newest copy; one bookmark is added.
+        let facade = FakeWatchCommandFacade()
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        #expect(facade.addedWatchBookmarkPayloads.count == 1)
+        let saved = fixture.memoDirectory.appendingPathComponent("watch-memo-1.m4a")
+        #expect(try Data(contentsOf: saved) == Data("second".utf8))
     }
 
     @Test("a non-UUID bookmark id never names a path in the store")
@@ -550,6 +560,58 @@ struct WatchReceivedFileDrainTests {
         #expect(UUID(uuidString: captureID) != nil)
         let entry = try #require(fixture.store.pendingEntries().first)
         #expect(entry.fileURL.deletingLastPathComponent().path == fixture.store.directory.path)
+
+        // The stable staged id replaces the invalid one, so a retry after a
+        // crash merges into the same bookmark instead of minting a new id.
+        let facade = FakeWatchCommandFacade()
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        let payload = try #require(facade.addedWatchBookmarkPayloads.first)
+        #expect(payload["bookmarkID"] as? String == captureID)
+    }
+
+    @Test("a dot or empty memo file name cannot address the memo directory or its parent")
+    func unsafeMemoFileNameFallsBackToAPlainName() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let sentinel = fixture.memoDirectory.appendingPathComponent("existing.m4a")
+        try Data("keep".utf8).write(to: sentinel)
+        for unsafeName in ["..", ".", "", "/"] {
+            try fixture.store.stage(
+                fileAt: try fixture.makeDelivery(named: "delivered.m4a"),
+                metadata: voiceMetadata(fileName: unsafeName))
+        }
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 4)
+        #expect(try Data(contentsOf: sentinel) == Data("keep".utf8))
+        for payload in facade.addedWatchBookmarkPayloads {
+            let name = try #require(payload["voiceMemoFileName"] as? String)
+            #expect(WatchReceivedFileStore.isSafeFileName(name))
+            #expect(
+                FileManager.default.fileExists(
+                    atPath: fixture.memoDirectory.appendingPathComponent(name).path))
+        }
+    }
+
+    @Test("an envelope naming a path outside the store is kept, not followed")
+    func envelopeWithUnsafeStagedNameIsKept() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let directory = fixture.store.directory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let envelope = directory.appendingPathComponent("\(UUID().uuidString).envelope.plist")
+        let crafted: [String: Any] = [
+            "version": 1, "captureID": UUID().uuidString, "stagedFileName": "..",
+            "metadata": voiceMetadata(),
+        ]
+        try PropertyListSerialization.data(fromPropertyList: crafted, format: .binary, options: 0)
+            .write(to: envelope)
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 0)
+        #expect(facade.calls.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: envelope.path))
+        #expect(FileManager.default.fileExists(atPath: fixture.memoDirectory.path))
     }
 
     @Test("files with an unsupported command are dropped, as before")

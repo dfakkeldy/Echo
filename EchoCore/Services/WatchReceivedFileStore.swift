@@ -71,8 +71,12 @@ nonisolated struct WatchReceivedFileStore: Sendable {
     /// synchronously from `session(_:didReceive:)`: WatchConnectivity deletes
     /// the source once that callback returns.
     ///
-    /// Re-delivery of the same capture id replaces the earlier staged copy.
-    /// Both describe the same capture, and the bookmark merge dedupes by id.
+    /// Every stage writes its audio under a fresh name and never deletes an
+    /// earlier file, so nothing already durable is at risk while it runs. A
+    /// re-delivery of the same capture id atomically replaces the envelope,
+    /// which then points at the newest audio; both copies describe the same
+    /// capture, and the bookmark merge dedupes by id. The superseded audio is
+    /// left as an orphan (kept, like any other).
     @discardableResult
     func stage(fileAt sourceURL: URL, metadata: [String: Any]?, now: Date = .now) throws
         -> String
@@ -82,17 +86,17 @@ nonisolated struct WatchReceivedFileStore: Sendable {
 
         let metadata = metadata ?? [:]
         let captureID = Self.captureID(from: metadata)
-        let pathExtension = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
-        let stagedFileName = "\(captureID).\(pathExtension)"
+        let pathExtension = Self.isSafeFileName(sourceURL.pathExtension)
+            ? sourceURL.pathExtension : "m4a"
+        let stagedFileName = "\(captureID)-\(UUID().uuidString).\(pathExtension)"
         let stagedURL = directory.appendingPathComponent(stagedFileName)
 
-        if fileManager.fileExists(atPath: stagedURL.path) {
-            try fileManager.removeItem(at: stagedURL)
-        }
         do {
             // Same volume as the WatchConnectivity inbox, so this is a rename.
             try fileManager.moveItem(at: sourceURL, to: stagedURL)
         } catch {
+            // A partial copy is harmless: no envelope names it until the copy
+            // finished and the envelope below commits.
             try fileManager.copyItem(at: sourceURL, to: stagedURL)
         }
 
@@ -126,17 +130,17 @@ nonisolated struct WatchReceivedFileStore: Sendable {
         var entries: [Entry] = []
         for name in names where name.hasSuffix(Self.envelopeSuffix) {
             let envelopeURL = directory.appendingPathComponent(name)
+            // Never follow a path out of the store, whatever the envelope says.
             guard let data = try? Data(contentsOf: envelopeURL),
                 let plist = try? PropertyListSerialization.propertyList(
                     from: data, options: [], format: nil) as? [String: Any],
                 let captureID = plist["captureID"] as? String,
-                let storedName = plist["stagedFileName"] as? String
+                let stagedFileName = plist["stagedFileName"] as? String,
+                Self.isSafeFileName(stagedFileName)
             else {
                 Self.logger.error("Kept an unreadable Watch file envelope for a later retry")
                 continue
             }
-            // Never follow a path out of the store, whatever the envelope says.
-            let stagedFileName = URL(fileURLWithPath: storedName).lastPathComponent
             let receivedAt = (plist["receivedAt"] as? Double).map(Date.init(timeIntervalSince1970:))
             let metadata = plist["metadata"] as? [String: Any] ?? [:]
             entries.append(
@@ -182,6 +186,13 @@ nonisolated struct WatchReceivedFileStore: Sendable {
             return uuid.uuidString
         }
         return UUID().uuidString
+    }
+
+    /// A single, ordinary path component: not empty, not `.` or `..`, and no
+    /// separator. Anything else could resolve to the store or its parent.
+    static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
+            && !name.contains("\0")
     }
 
     /// `transferFile` metadata is a property list by contract. If a value ever

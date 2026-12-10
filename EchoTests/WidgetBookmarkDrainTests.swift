@@ -93,4 +93,50 @@ struct WidgetBookmarkDrainTests {
         // Without a book key nothing can be staged, and the caller is told so.
         #expect(!model.addWatchBookmark(from: ["timestamp": 1.0], appGroupDefaults: appGroup))
     }
+
+    @Test("A Watch capture for a SQL-backed book stays staged until the database installs")
+    func watchCaptureForSQLBackedBookWaitsForDatabase() async throws {
+        let model = PlayerModel()
+        // Not the current book, and already migrated: SQL owns its bookmarks
+        // and the legacy store is never read for it again.
+        let storageKey = "file:///tmp/EchoWatchSQL-\(UUID().uuidString)/"
+        let migratedFlag = "Echo.bookmarksSQL." + storageKey
+        model.persistence.markBookmarksMigratedToSQL(for: storageKey)
+        defer { UserDefaults.standard.removeObject(forKey: migratedFlag) }
+        let appGroupKey = "bookmarks_\(storageKey)"
+        defer { UserDefaults.standard.removeObject(forKey: appGroupKey) }
+
+        let suiteName = "com.echo.tests.watchsql.\(UUID().uuidString)"
+        let appGroup = try #require(UserDefaults(suiteName: suiteName))
+        appGroup.removePersistentDomain(forName: suiteName)
+        defer { appGroup.removePersistentDomain(forName: suiteName) }
+
+        let watchID = UUID()
+        let payload: [String: Any] = [
+            "bookmarkID": watchID.uuidString,
+            "bookmarkStorageKey": storageKey,
+            "timestamp": 12.5,
+            "voiceMemoFileName": "watch-memo.m4a",
+        ]
+
+        // Before the database installs, the capture must not be merged into
+        // the legacy store (and cleared from the App Group).
+        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
+        #expect(appGroup.data(forKey: appGroupKey) != nil)
+
+        let database = try DatabaseService(inMemory: ())
+        try AudiobookDAO(db: database.writer).insert(
+            AudiobookRecord(
+                id: storageKey, title: "Book", duration: 0, addedAt: "2026-12-10T00:00:00Z"))
+        model.databaseService = database
+        for task in model.drainPendingWidgetBookmarks(from: appGroup) { await task.value }
+
+        // A redelivery after the database installed converges on the same row.
+        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
+        for task in model.drainPendingWidgetBookmarks(from: appGroup) { await task.value }
+
+        let rows = try BookmarkDAO(db: database.writer).bookmarks(for: storageKey)
+        #expect(rows.filter { $0.id == watchID.uuidString }.count == 1)
+        #expect(appGroup.data(forKey: appGroupKey) == nil)
+    }
 }

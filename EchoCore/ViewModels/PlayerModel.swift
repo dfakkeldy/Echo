@@ -885,6 +885,11 @@ final class PlayerModel {
     /// each delivery, on session activation, when the database installs and on
     /// foreground, so a capture interrupted by termination is recovered.
     func drainWatchReceivedFiles() {
+        // Before the database installs, a merge would land in the legacy store,
+        // which a SQL-migrated book never reads again; in "Continue Offline"
+        // the database is in memory and would drop the capture on quit. Either
+        // way the files stay staged until a durable database drains them.
+        guard let databaseService, databaseService.dbPath != ":memory:" else { return }
         watchCommandRouter.drainReceivedFiles(from: watchSyncManager.receivedFileStore)
     }
 
@@ -899,6 +904,7 @@ final class PlayerModel {
             if let db = newValue {
                 sessionRecorder = PlaybackSessionRecorder(writer: db.writer, database: db)
                 retryPendingABSProgressIfNeeded()
+                drainPendingWidgetBookmarks()
                 drainWatchReceivedFiles()
             } else {
                 sessionRecorder = nil

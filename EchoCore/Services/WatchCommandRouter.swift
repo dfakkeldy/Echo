@@ -250,9 +250,13 @@ final class WatchCommandRouter {
             return true
         }
 
-        let fileName =
-            (entry.metadata["voiceMemoFileName"] as? String) ?? entry.originalFileName
-        let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
+        // Only a plain file name may name the destination: `""`, `.` or `..`
+        // would resolve to the memo directory or its parent, which the
+        // overwrite below would then delete.
+        let safeFileName =
+            Self.safeMemoFileName(
+                entry.metadata["voiceMemoFileName"] as? String, entry.originalFileName)
+            ?? "watch-memo-\(entry.captureID).m4a"
         let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
 
         do {
@@ -271,7 +275,19 @@ final class WatchCommandRouter {
 
         var metadata = entry.metadata
         metadata["voiceMemoFileName"] = safeFileName
+        // The capture id is the Watch's bookmarkID when it sent a valid one,
+        // and a stable staged id otherwise, so a retry never mints a new id.
+        metadata["bookmarkID"] = entry.captureID
         return facade.addWatchBookmark(from: metadata)
+    }
+
+    /// The first candidate that reduces to a plain file name, or nil.
+    private static func safeMemoFileName(_ candidates: String?...) -> String? {
+        candidates.lazy
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0).lastPathComponent }
+            .first(where: WatchReceivedFileStore.isSafeFileName)
     }
 
     private func addWatchVoiceBookmark(from payload: [String: Any]) {
@@ -279,9 +295,9 @@ final class WatchCommandRouter {
             return
         }
 
-        let fileName =
-            (payload["voiceMemoFileName"] as? String) ?? "watch-memo-\(UUID().uuidString).m4a"
-        let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
+        let safeFileName =
+            Self.safeMemoFileName(payload["voiceMemoFileName"] as? String)
+            ?? "watch-memo-\(UUID().uuidString).m4a"
         let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
         var metadata = payload
         metadata["voiceMemoFileName"] = safeFileName
