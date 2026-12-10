@@ -593,6 +593,30 @@ struct WatchReceivedFileDrainTests {
         }
     }
 
+    @Test("with no usable file name the memo gets a name from the capture id")
+    func memoWithoutUsableNameUsesCaptureIDName() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let directory = fixture.store.directory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let captureID = UUID().uuidString
+        try Data("voice".utf8).write(to: directory.appendingPathComponent("\(captureID)-a.m4a"))
+        let metadata = voiceMetadata(bookmarkID: captureID, fileName: "..")
+        let envelope: [String: Any] = [
+            "version": 1, "captureID": captureID, "stagedFileName": "\(captureID)-a.m4a",
+            "originalFileName": "..", "metadata": metadata,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0)
+            .write(to: directory.appendingPathComponent("\(captureID).envelope.plist"))
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        let payload = try #require(facade.addedWatchBookmarkPayloads.first)
+        #expect(payload["voiceMemoFileName"] as? String == "watch-memo-\(captureID).m4a")
+        let saved = fixture.memoDirectory.appendingPathComponent("watch-memo-\(captureID).m4a")
+        #expect(try Data(contentsOf: saved) == Data("voice".utf8))
+    }
+
     @Test("an envelope naming a path outside the store is kept, not followed")
     func envelopeWithUnsafeStagedNameIsKept() throws {
         let fixture = try Fixture()
@@ -606,11 +630,23 @@ struct WatchReceivedFileDrainTests {
         ]
         try PropertyListSerialization.data(fromPropertyList: crafted, format: .binary, options: 0)
             .write(to: envelope)
+        // A capture id that is not a UUID could name a path through the
+        // fallback memo name, so it is not followed either.
+        try Data("voice".utf8).write(to: directory.appendingPathComponent("staged.m4a"))
+        let badID = directory.appendingPathComponent("\(UUID().uuidString).envelope.plist")
+        let badIDEnvelope: [String: Any] = [
+            "version": 1, "captureID": "../../outside", "stagedFileName": "staged.m4a",
+            "metadata": voiceMetadata(),
+        ]
+        try PropertyListSerialization.data(
+            fromPropertyList: badIDEnvelope, format: .binary, options: 0
+        ).write(to: badID)
         let facade = FakeWatchCommandFacade()
 
         #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 0)
         #expect(facade.calls.isEmpty)
         #expect(FileManager.default.fileExists(atPath: envelope.path))
+        #expect(FileManager.default.fileExists(atPath: badID.path))
         #expect(FileManager.default.fileExists(atPath: fixture.memoDirectory.path))
     }
 

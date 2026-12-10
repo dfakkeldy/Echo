@@ -135,6 +135,7 @@ nonisolated struct WatchReceivedFileStore: Sendable {
                 let plist = try? PropertyListSerialization.propertyList(
                     from: data, options: [], format: nil) as? [String: Any],
                 let captureID = plist["captureID"] as? String,
+                UUID(uuidString: captureID) != nil,
                 let stagedFileName = plist["stagedFileName"] as? String,
                 Self.isSafeFileName(stagedFileName)
             else {

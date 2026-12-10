@@ -119,10 +119,14 @@ struct WidgetBookmarkDrainTests {
             "voiceMemoFileName": "watch-memo.m4a",
         ]
 
-        // Before the database installs, the capture must not be merged into
-        // the legacy store (and cleared from the App Group).
+        // Delivered twice before the database installs: staged once, and not
+        // merged into the legacy store (which would also clear the App Group).
         #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
-        #expect(appGroup.data(forKey: appGroupKey) != nil)
+        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
+        let stagedData = try #require(appGroup.data(forKey: appGroupKey))
+        let staged = try JSONDecoder().decode([Bookmark].self, from: stagedData)
+        #expect(staged.map(\.id) == [watchID])
+        #expect(model.persistence.loadBookmarks(for: storageKey).isEmpty)
 
         let database = try DatabaseService(inMemory: ())
         try AudiobookDAO(db: database.writer).insert(
@@ -131,12 +135,37 @@ struct WidgetBookmarkDrainTests {
         model.databaseService = database
         for task in model.drainPendingWidgetBookmarks(from: appGroup) { await task.value }
 
-        // A redelivery after the database installed converges on the same row.
-        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
-        for task in model.drainPendingWidgetBookmarks(from: appGroup) { await task.value }
-
         let rows = try BookmarkDAO(db: database.writer).bookmarks(for: storageKey)
-        #expect(rows.filter { $0.id == watchID.uuidString }.count == 1)
+        #expect(rows.map(\.id) == [watchID.uuidString])
         #expect(appGroup.data(forKey: appGroupKey) == nil)
+    }
+
+    @Test("Staged Watch files wait for a disk-backed database")
+    func watchFilesWaitForADurableDatabase() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoWatchDrainGuard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = WatchReceivedFileStore(
+            directory: root.appendingPathComponent("store", isDirectory: true))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let delivered = root.appendingPathComponent("delivered.m4a")
+        try Data("voice".utf8).write(to: delivered)
+        try store.stage(
+            fileAt: delivered,
+            metadata: [
+                "command": "addWatchVoiceBookmark", "bookmarkID": UUID().uuidString,
+                "bookmarkStorageKey": "book-guard", "timestamp": 1.0,
+            ])
+        let model = PlayerModel(receivedFileStore: store)
+
+        // No database yet: a merge would land in the legacy store.
+        model.drainWatchReceivedFiles()
+        #expect(store.pendingEntries().count == 1)
+
+        // "Continue Offline" installs an in-memory database, which would drop
+        // the capture on quit; installing it must not consume the file.
+        model.databaseService = try DatabaseService(inMemory: ())
+        model.drainWatchReceivedFiles()
+        #expect(store.pendingEntries().count == 1)
     }
 }

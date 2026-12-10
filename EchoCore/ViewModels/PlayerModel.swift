@@ -22,7 +22,7 @@ final class PlayerModel {
     // MARK: - Services
 
     let playbackController = PlaybackController()
-    let watchSyncManager = WatchSyncManager()
+    let watchSyncManager: WatchSyncManager
     #if os(iOS)
         @ObservationIgnored var watchStateSequenceGenerator = WatchStateSequenceGenerator()
         @ObservationIgnored var lastWatchArtworkVersion: Int?
@@ -904,7 +904,6 @@ final class PlayerModel {
             if let db = newValue {
                 sessionRecorder = PlaybackSessionRecorder(writer: db.writer, database: db)
                 retryPendingABSProgressIfNeeded()
-                drainPendingWidgetBookmarks()
                 drainWatchReceivedFiles()
             } else {
                 sessionRecorder = nil
@@ -912,7 +911,10 @@ final class PlayerModel {
         }
     }
 
-    init() {
+    /// - Parameter receivedFileStore: where Watch file deliveries are staged.
+    ///   Tests pass a temporary store; the app uses the App Group one.
+    init(receivedFileStore: WatchReceivedFileStore = .standard) {
+        watchSyncManager = WatchSyncManager(receivedFileStore: receivedFileStore)
         SettingsManager.registerDefaults()
 
         playlistManager = PlaylistManager(state: playbackController.state, persistence: persistence)

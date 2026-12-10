@@ -323,9 +323,8 @@ final class WatchCommandRouter {
         -> Bool
     {
         do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
-            }
+            // `.atomic` replaces an existing file only once the new bytes are
+            // written, so a failed write never removes the previous memo.
             try data.write(to: destinationURL, options: .atomic)
             return true
         } catch {
