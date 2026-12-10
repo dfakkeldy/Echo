@@ -197,14 +197,15 @@ nonisolated struct PlaylistManifestService {
             guard var manifest = readUnlocked(from: folderURL) else { return .success(false) }
             var changed = false
             if let lastTrackID = manifest.playbackState.lastTrackId,
-                let rebased = rebase(lastTrackID)
+                let rebased = rebase(lastTrackID), rebased != lastTrackID
             {
                 manifest.playbackState.lastTrackId = rebased
                 changed = true
             }
             if var bookmarks = manifest.bookmarks {
                 for index in bookmarks.indices {
-                    guard let trackID = bookmarks[index].trackId, let rebased = rebase(trackID)
+                    guard let trackID = bookmarks[index].trackId, let rebased = rebase(trackID),
+                        rebased != trackID
                     else { continue }
                     bookmarks[index].trackId = rebased
                     changed = true

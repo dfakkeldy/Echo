@@ -74,7 +74,9 @@ final class DatabaseService {
                 ContainerPathRepair.runIfNeeded(writer: writer) { rekeys.append($0) }
             }
             // State kept outside SQL (resume keys, playlist manifests) follows
-            // the re-keyed books before any view can restore from it.
+            // the re-keyed books before any view can restore from it. A launch
+            // deferred to the background starts no more disk work.
+            try token?.check()
             afterContainerRepair?(rekeys)
             try token?.check()
             Logger(category: "DatabaseService").info(

@@ -11,7 +11,9 @@ import Testing
 /// build a book under a scratch "new container", save state under a dead
 /// "old container" path, and check that the saved track and offset survive.
 @MainActor
-@Suite struct ContainerMoveResumeTests {
+// Serialized: two tests build a PlayerModel, which touches process-wide
+// UserDefaults and audio-session state across suspension points.
+@Suite(.serialized) struct ContainerMoveResumeTests {
     private static let oldDocuments =
         "file:///private/var/mobile/Containers/Data/Application/OLD-UUID/Documents/"
 
@@ -340,5 +342,67 @@ import Testing
         #expect(persistence.getBookProgress(for: old)?.time == 42)
         #expect(persistence.getBookProgress(for: missing)?.time == 7)
         #expect(persistence.getBookProgress(for: foreign)?.time == 9)
+    }
+
+    @Test func newestStaleGenerationWinsWhenTwoMapToOneBook() throws {
+        let container = try ScratchContainer()
+        defer { container.remove() }
+        let folder = try container.makeFolder("Twice")
+        let new = folder.absoluteString
+        // A book that lived through two moves before this step existed. The
+        // older generation's UUID sorts first, so key order cannot pick it.
+        let base = "file:///private/var/mobile/Containers/Data/Application/"
+        let older = base + "AAAA-OLDER/Documents/Twice/"
+        let newer = base + "ZZZZ-NEWER/Documents/Twice/"
+
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        persistence.saveBookProgress(for: older, trackId: older + "01.m4a", time: 300)
+        persistence.savePauseTimestamp(Date(timeIntervalSince1970: 1_700_000_000), for: older)
+        persistence.saveBookProgress(for: newer, trackId: newer + "02.m4a", time: 2_700)
+        let newerPause = Date(timeIntervalSince1970: 1_750_000_000)
+        persistence.savePauseTimestamp(newerPause, for: newer)
+
+        let outcome = ContainerMoveResumeRebase.run(
+            rekeys: [], defaults: suite.defaults, anchors: container.anchors)
+        #expect(outcome.movedKeys == 2)
+        #expect(outcome.skippedKeys == 2)
+
+        let progress = try #require(persistence.getBookProgress(for: new))
+        #expect(progress.time == 2_700)
+        #expect(progress.trackId == new + "02.m4a")
+        #expect(persistence.getPauseTimestamp(for: new) == newerPause)
+        // The older generation is kept, and a second run changes nothing.
+        #expect(persistence.getBookProgress(for: older)?.time == 300)
+        let again = ContainerMoveResumeRebase.run(
+            rekeys: [], defaults: suite.defaults, anchors: container.anchors)
+        #expect(again.movedKeys == 0)
+        #expect(persistence.getBookProgress(for: new)?.time == 2_700)
+    }
+
+    @Test func pathRebaserMatchesBothContainerPathForms() {
+        let base = "mobile/Containers/Data/Application/"
+        var pairs = PathRebaser()
+        pairs.add(
+            old: "file:///var/" + base + "OLD/Documents/Book/",
+            new: "file:///var/" + base + "NEW/Documents/Book/", attestedOrder: 0)
+
+        // The same container reported through /private/var still matches,
+        // and the result takes the pair's form.
+        #expect(
+            pairs.rebased("file:///private/var/" + base + "OLD/Documents/Book/Disc%201/01.mp3")
+                == "file:///var/" + base + "NEW/Documents/Book/Disc%201/01.mp3")
+        #expect(pairs.attestedOrder(of: "file:///private/var/" + base + "OLD/Documents/Book/") == 0)
+        #expect(pairs.rebased("file:///var/" + base + "OTHER/Documents/Book/01.mp3") == nil)
+        // A sibling whose name only starts with the book's name is not inside it.
+        #expect(pairs.rebased("file:///var/" + base + "OLD/Documents/Book%202/01.mp3") == nil)
+
+        // Two generations onto one folder visit that folder once.
+        pairs.add(
+            old: "file:///private/var/" + base + "OLDER/Documents/Book/",
+            new: "file:///var/" + base + "NEW/Documents/Book/")
+        #expect(pairs.newIDs == ["file:///var/" + base + "NEW/Documents/Book/"])
+        #expect(pairs.attestedOrder(of: "file:///var/" + base + "OLDER/Documents/Book/") == nil)
     }
 }

@@ -58,15 +58,13 @@ nonisolated enum ContainerMoveResumeRebase {
     ) -> Outcome {
         var outcome = Outcome()
         var pairs = PathRebaser()
-        for rekey in rekeys {
-            pairs.add(old: rekey.oldID, new: rekey.newID)
+        for (order, rekey) in rekeys.enumerated() {
+            pairs.add(old: rekey.oldID, new: rekey.newID, attestedOrder: order)
         }
 
-        // Every per-book key whose URL suffix is stale, in a stable order so
-        // a collision between two stale generations resolves the same way on
-        // every run.
+        // Every per-book key whose URL suffix is stale.
         let prefixes = Persistence.containerScopedKeyPrefixes
-        var staleKeys: [(key: String, prefix: String, id: String)] = []
+        var staleKeys: [StaleKey] = []
         for key in defaults.dictionaryRepresentation().keys.sorted() {
             // Longest prefix first, although no listed prefix contains another.
             guard
@@ -84,84 +82,154 @@ nonisolated enum ContainerMoveResumeRebase {
                 pairs.add(old: id, new: derived.newID)
             }
             guard pairs.rebased(id) != nil else { continue }
-            staleKeys.append((key: key, prefix: prefix, id: id))
+            staleKeys.append(StaleKey(key: key, prefix: prefix, id: id))
         }
 
-        for stale in staleKeys {
-            guard let newID = pairs.rebased(stale.id),
-                let value = defaults.object(forKey: stale.key)
-            else { continue }
-            let newKey = stale.prefix + newID
-            guard defaults.object(forKey: newKey) == nil else {
-                // The current generation already wrote this key; keep both.
-                outcome.skippedKeys += 1
-                continue
-            }
-            defaults.set(pairs.rewrite(value), forKey: newKey)
-            defaults.removeObject(forKey: stale.key)
-            outcome.movedKeys += 1
+        let lastBookID = defaults.string(forKey: Persistence.lastLibraryBookIDDefaultsKey)
+        if let lastBookID, pairs.rebased(lastBookID) == nil,
+            let derived = ContainerPathRepair.strandedRebase(
+                of: lastBookID, anchors: anchors, fileManager: fileManager)
+        {
+            pairs.add(old: lastBookID, new: derived.newID)
         }
 
-        if let lastBookID = defaults.string(forKey: Persistence.lastLibraryBookIDDefaultsKey) {
-            if pairs.rebased(lastBookID) == nil,
-                let derived = ContainerPathRepair.strandedRebase(
-                    of: lastBookID, anchors: anchors, fileManager: fileManager)
-            {
-                pairs.add(old: lastBookID, new: derived.newID)
-            }
-            if let newID = pairs.rebased(lastBookID) {
-                defaults.set(newID, forKey: Persistence.lastLibraryBookIDDefaultsKey)
-                outcome.rebasedLastLibraryBook = true
-            }
-        }
-
-        // Manifests live inside the (already moved) book folder; only their
-        // absolute track ids are stale.
+        // Manifests first. Their rewrite is idempotent, and the stale keys
+        // below are what lets a later run rediscover these pairs, so the keys
+        // move last: a run stopped part-way is finished by the next launch.
+        // A track id can also be a generation older than its book's pair
+        // (left behind by a build without this step), so fall back to the
+        // SQL repair's own stranded-path check.
         for newID in pairs.newIDs {
             guard let folderURL = URL(string: newID), folderURL.isFileURL else { continue }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: folderURL.path, isDirectory: &isDirectory),
                 isDirectory.boolValue
             else { continue }
-            let result = PlaylistManifestService.rebaseTrackIDs(folderURL: folderURL) {
-                pairs.rebased($0)
+            let result = PlaylistManifestService.rebaseTrackIDs(folderURL: folderURL) { id in
+                pairs.rebased(id)
+                    ?? ContainerPathRepair.strandedRebase(
+                        of: id, anchors: anchors, fileManager: fileManager)?.newID
             }
             if case .success(true) = result { outcome.rewrittenManifests += 1 }
         }
+
+        // Several stale generations of one book can map to the same current
+        // key (a book that lived through two moves before this step existed).
+        // The newest generation wins: the one paused most recently, then the
+        // one the SQL repair kept (it reports books oldest first). Ranks are
+        // taken before anything moves, because the pause timestamp is itself
+        // one of the moved keys. Losing keys are kept, like any value the
+        // current key already holds.
+        var ranks: [String: Rank] = [:]
+        for stale in staleKeys {
+            let paused = defaults.object(forKey: Persistence.pauseTimestampKeyPrefix + stale.id)
+            ranks[stale.key] = Rank(
+                pausedAt: (paused as? Double) ?? -.infinity,
+                attestedOrder: pairs.attestedOrder(of: stale.id) ?? -1,
+                key: stale.key)
+        }
+        var groups: [String: [StaleKey]] = [:]
+        for stale in staleKeys {
+            guard let newID = pairs.rebased(stale.id) else { continue }
+            groups[stale.prefix + newID, default: []].append(stale)
+        }
+        for newKey in groups.keys.sorted() {
+            let candidates = groups[newKey] ?? []
+            guard defaults.object(forKey: newKey) == nil else {
+                // The current generation already wrote this key; keep both.
+                outcome.skippedKeys += candidates.count
+                continue
+            }
+            guard
+                let winner = candidates.max(by: {
+                    (ranks[$0.key] ?? .lowest) < (ranks[$1.key] ?? .lowest)
+                }),
+                let value = defaults.object(forKey: winner.key)
+            else { continue }
+            defaults.set(pairs.rewrite(value), forKey: newKey)
+            defaults.removeObject(forKey: winner.key)
+            outcome.movedKeys += 1
+            outcome.skippedKeys += candidates.count - 1
+        }
+
+        if let lastBookID, let newID = pairs.rebased(lastBookID) {
+            defaults.set(newID, forKey: Persistence.lastLibraryBookIDDefaultsKey)
+            outcome.rebasedLastLibraryBook = true
+        }
         return outcome
+    }
+
+    private struct StaleKey {
+        let key: String
+        let prefix: String
+        let id: String
+    }
+
+    /// Orders stale generations of one key: newest pause first, then the
+    /// SQL repair's order, then the key itself so the choice is stable.
+    private struct Rank: Comparable {
+        var pausedAt: Double
+        var attestedOrder: Int
+        var key: String
+
+        static let lowest = Rank(pausedAt: -.infinity, attestedOrder: -1, key: "")
+
+        static func < (lhs: Rank, rhs: Rank) -> Bool {
+            (lhs.pausedAt, lhs.attestedOrder, lhs.key) < (rhs.pausedAt, rhs.attestedOrder, rhs.key)
+        }
     }
 }
 
 /// Old-to-new id prefix pairs. An id is rebased when it equals an old id or
-/// lies inside an old folder; the longest matching old id wins.
+/// lies inside an old folder; the longest matching old id wins. iOS reports a
+/// container as `/private/var/…` or `/var/…` depending on the API that made
+/// the URL, so matching ignores that difference; the result always takes the
+/// pair's new form, the same form the SQL repair writes.
 nonisolated struct PathRebaser: Sendable {
     private var pairs: [String: String] = [:]
+    private var attested: [String: Int] = [:]
 
-    var newIDs: [String] { pairs.values.sorted() }
+    var newIDs: [String] { Array(Set(pairs.values)).sorted() }
 
-    mutating func add(old: String, new: String) {
+    mutating func add(old: String, new: String, attestedOrder: Int? = nil) {
         guard old != new, pairs[old] == nil else { return }
         pairs[old] = new
+        if let attestedOrder { attested[old] = attestedOrder }
     }
 
-    func rebased(_ id: String) -> String? {
-        var best: (old: String, new: String)?
+    func rebased(_ id: String) -> String? { match(id)?.rebased }
+
+    /// The SQL repair's position for the pair `id` falls under (later is
+    /// newer), or nil when the pair was derived from stale keys.
+    func attestedOrder(of id: String) -> Int? {
+        match(id).flatMap { attested[$0.old] }
+    }
+
+    private static let privateVar = "file:///private/var/"
+    private static let plainVar = "file:///var/"
+
+    private static func canonical(_ id: String) -> String {
+        id.hasPrefix(privateVar) ? plainVar + id.dropFirst(privateVar.count) : id
+    }
+
+    private static func folder(_ id: String) -> String {
+        id.hasSuffix("/") ? id : id + "/"
+    }
+
+    private func match(_ id: String) -> (old: String, rebased: String)? {
+        let canonicalID = Self.canonical(id)
+        var best: (old: String, canonicalOld: String, new: String)?
         for (old, new) in pairs {
-            let matches: Bool
-            if id == old {
-                matches = true
-            } else {
-                let oldFolder = old.hasSuffix("/") ? old : old + "/"
-                matches = id.hasPrefix(oldFolder)
-            }
-            guard matches, old.count > (best?.old.count ?? -1) else { continue }
-            best = (old, new)
+            let canonicalOld = Self.canonical(old)
+            let matches =
+                canonicalID == canonicalOld || canonicalID.hasPrefix(Self.folder(canonicalOld))
+            guard matches, canonicalOld.count > (best?.canonicalOld.count ?? -1) else { continue }
+            best = (old, canonicalOld, new)
         }
         guard let best else { return nil }
-        if id == best.old { return best.new }
-        let oldFolder = best.old.hasSuffix("/") ? best.old : best.old + "/"
-        let newFolder = best.new.hasSuffix("/") ? best.new : best.new + "/"
-        return newFolder + id.dropFirst(oldFolder.count)
+        if canonicalID == best.canonicalOld { return (best.old, best.new) }
+        let suffix = canonicalID.dropFirst(Self.folder(best.canonicalOld).count)
+        return (best.old, Self.folder(best.new) + suffix)
     }
 
     /// Rewrites every string, array element and dictionary key or value that
@@ -174,7 +242,10 @@ nonisolated struct PathRebaser: Sendable {
             return array.map { rewrite($0) }
         case let dictionary as [String: Any]:
             var result: [String: Any] = [:]
-            for (key, element) in dictionary {
+            // Sorted, so two stale keys that land on one key resolve the same
+            // way on every run.
+            for key in dictionary.keys.sorted() {
+                guard let element = dictionary[key] else { continue }
                 let newKey = rebased(key) ?? key
                 // An entry already under the current key wins over a stale one.
                 if result[newKey] != nil, newKey != key { continue }
