@@ -114,45 +114,60 @@ nonisolated enum ContainerMoveResumeRebase {
         }
 
         // Several stale generations of one book can map to the same current
-        // key (a book that lived through two moves before this step existed).
-        // The newest generation wins. The SQL repair names it: its row moved
-        // with the book on every earlier launch, so its old id is the
-        // generation the app used last. Among generations it does not name,
-        // the one paused most recently wins (Play clears the pause timestamp,
-        // so it cannot outrank the SQL repair). Ranks are taken before
-        // anything moves, because the pause timestamp is itself one of the
-        // moved keys. Losing keys are kept, like any value the current key
-        // already holds.
-        var ranks: [String: Rank] = [:]
-        for stale in staleKeys {
-            let paused = defaults.object(forKey: Persistence.pauseTimestampKeyPrefix + stale.id)
-            ranks[stale.key] = Rank(
-                pausedAt: (paused as? Double) ?? -.infinity,
-                attestedOrder: pairs.attestedOrder(of: stale.id) ?? -1,
-                key: stale.key)
-        }
-        var groups: [String: [StaleKey]] = [:]
+        // book (a book that lived through two moves before this step existed).
+        // One generation wins per book, and only its keys move, so the book's
+        // progress, last track and pause time all come from the same
+        // generation. The SQL repair names the newest one: its row moved with
+        // the book on every earlier launch, so its old id is the generation the
+        // app used last. Among generations it does not name, the one paused
+        // most recently wins (Play clears the pause timestamp, so it cannot
+        // outrank the SQL repair). Ranks are read before anything moves,
+        // because the pause timestamp is itself one of the moved keys. Losing
+        // keys are kept, like any value the current key already holds.
+        var generations: [String: Set<String>] = [:]
         for stale in staleKeys {
             guard let newID = pairs.rebased(stale.id) else { continue }
-            groups[stale.prefix + newID, default: []].append(stale)
+            // A generation is one old container, in either spelling.
+            generations[newID, default: []].insert(PathRebaser.canonical(stale.id))
         }
-        for newKey in groups.keys.sorted() {
-            let candidates = groups[newKey] ?? []
-            guard defaults.object(forKey: newKey) == nil else {
-                // The current generation already wrote this key; keep both.
-                outcome.skippedKeys += candidates.count
+        var winners: [String: String] = [:]
+        for (newID, generationIDs) in generations {
+            let ranked = generationIDs.map { id in
+                let paused = [id, PathRebaser.otherSpelling(of: id)].compactMap { $0 }
+                    .compactMap {
+                        defaults.object(forKey: Persistence.pauseTimestampKeyPrefix + $0) as? Double
+                    }
+                    .max()
+                return (
+                    id: id,
+                    rank: Rank(
+                        pausedAt: paused ?? -.infinity,
+                        attestedOrder: pairs.attestedOrder(of: id) ?? -1,
+                        key: id))
+            }
+            winners[newID] = ranked.max(by: { $0.rank < $1.rank })?.id
+        }
+        for stale in staleKeys {
+            guard let newID = pairs.rebased(stale.id),
+                winners[newID] == PathRebaser.canonical(stale.id)
+            else {
+                outcome.skippedKeys += 1
                 continue
             }
-            guard
-                let winner = candidates.max(by: {
-                    (ranks[$0.key] ?? .lowest) < (ranks[$1.key] ?? .lowest)
-                }),
-                let value = defaults.object(forKey: winner.key)
-            else { continue }
+            let newKey = stale.prefix + newID
+            // The current generation may already have written this key, in
+            // either spelling of the container; keep both values then.
+            let alternateKey = PathRebaser.otherSpelling(of: newID).map { stale.prefix + $0 }
+            guard defaults.object(forKey: newKey) == nil,
+                alternateKey.map({ defaults.object(forKey: $0) == nil }) ?? true
+            else {
+                outcome.skippedKeys += 1
+                continue
+            }
+            guard let value = defaults.object(forKey: stale.key) else { continue }
             defaults.set(pairs.rewrite(value), forKey: newKey)
-            defaults.removeObject(forKey: winner.key)
+            defaults.removeObject(forKey: stale.key)
             outcome.movedKeys += 1
-            outcome.skippedKeys += candidates.count - 1
         }
 
         if let lastBookID, let newID = pairs.rebased(lastBookID) {
@@ -176,8 +191,6 @@ nonisolated enum ContainerMoveResumeRebase {
         var attestedOrder: Int
         var key: String
 
-        static let lowest = Rank(pausedAt: -.infinity, attestedOrder: -1, key: "")
-
         static func < (lhs: Rank, rhs: Rank) -> Bool {
             (lhs.attestedOrder, lhs.pausedAt, lhs.key) < (rhs.attestedOrder, rhs.pausedAt, rhs.key)
         }
@@ -189,12 +202,12 @@ nonisolated enum ContainerMoveResumeRebase {
 ///
 /// iOS spells one container `/private/var/…` or `/var/…` depending on the API
 /// that made the URL (a resolved bookmark gives `/private/var`, the container
-/// directory APIs give `/var`). Pairs are keyed and matched in the `/var`
-/// spelling, and a result keeps the spelling of the id it rebases: the code
-/// path that wrote an id computes the same spelling for the new container,
-/// so that is the spelling it will look the key up with.
+/// directory APIs give `/var`), so pairs are keyed and matched in the `/var`
+/// spelling. A result always takes the pair's new spelling: the one the SQL
+/// repair wrote, which Library and CarPlay open books by and which the last
+/// library book id is looked up with.
 nonisolated struct PathRebaser: Sendable {
-    /// Canonical old id to canonical new id.
+    /// Canonical old id to the new id as given.
     private var pairs: [String: String] = [:]
     private var attested: [String: Int] = [:]
 
@@ -202,9 +215,8 @@ nonisolated struct PathRebaser: Sendable {
 
     mutating func add(old: String, new: String, attestedOrder: Int? = nil) {
         let canonicalOld = Self.canonical(old)
-        let canonicalNew = Self.canonical(new)
-        guard canonicalOld != canonicalNew else { return }
-        if pairs[canonicalOld] == nil { pairs[canonicalOld] = canonicalNew }
+        guard canonicalOld != Self.canonical(new) else { return }
+        if pairs[canonicalOld] == nil { pairs[canonicalOld] = new }
         if let attestedOrder {
             attested[canonicalOld] = max(attested[canonicalOld] ?? -1, attestedOrder)
         }
@@ -218,10 +230,19 @@ nonisolated struct PathRebaser: Sendable {
         match(id).flatMap { attested[$0.old] }
     }
 
+    /// The same container path in its other spelling, or nil when `id` is
+    /// not under `/var` or `/private/var`.
+    static func otherSpelling(of id: String) -> String? {
+        if id.hasPrefix(privateVar) { return plainVar + id.dropFirst(privateVar.count) }
+        if id.hasPrefix(plainVar) { return privateVar + id.dropFirst(plainVar.count) }
+        return nil
+    }
+
     private static let privateVar = "file:///private/var/"
     private static let plainVar = "file:///var/"
 
-    private static func canonical(_ id: String) -> String {
+    /// The `/var` spelling of a container path.
+    static func canonical(_ id: String) -> String {
         id.hasPrefix(privateVar) ? plainVar + id.dropFirst(privateVar.count) : id
     }
 
@@ -238,13 +259,9 @@ nonisolated struct PathRebaser: Sendable {
             best = (old, new)
         }
         guard let best else { return nil }
-        var result =
-            canonicalID == best.old
-            ? best.new : Self.folder(best.new) + canonicalID.dropFirst(Self.folder(best.old).count)
-        if id.hasPrefix(Self.privateVar), result.hasPrefix(Self.plainVar) {
-            result = Self.privateVar + result.dropFirst(Self.plainVar.count)
-        }
-        return (best.old, result)
+        if canonicalID == best.old { return (best.old, best.new) }
+        let suffix = canonicalID.dropFirst(Self.folder(best.old).count)
+        return (best.old, Self.folder(best.new) + suffix)
     }
 
     /// Rewrites every string, array element and dictionary key or value that

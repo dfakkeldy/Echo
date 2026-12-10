@@ -408,6 +408,9 @@ import Testing
         #expect(progress.time == 2_700)
         #expect(progress.trackId == new + "02.m4a")
         #expect(persistence.getBookProgress(for: older)?.time == 300)
+        // Only the winning generation's keys move: the older generation's
+        // pause time does not land beside the live generation's progress.
+        #expect(persistence.getPauseTimestamp(for: new) == nil)
     }
 
     @Test func pathRebaserMatchesBothContainerPathForms() {
@@ -418,12 +421,12 @@ import Testing
             old: plain + "OLD/Documents/Book/", new: plain + "NEW/Documents/Book/",
             attestedOrder: 0)
 
-        // Either spelling of the old container matches, and the result keeps
-        // the spelling it was given: a resolved bookmark looks the key up with
-        // /private/var, the container APIs with /var.
+        // Either spelling of the old container matches, and the result takes
+        // the pair's spelling: the one the SQL repair wrote, which Library and
+        // CarPlay open the book by.
         #expect(
             pairs.rebased(private_ + "OLD/Documents/Book/Disc%201/01.mp3")
-                == private_ + "NEW/Documents/Book/Disc%201/01.mp3")
+                == plain + "NEW/Documents/Book/Disc%201/01.mp3")
         #expect(
             pairs.rebased(plain + "OLD/Documents/Book/Disc%201/01.mp3")
                 == plain + "NEW/Documents/Book/Disc%201/01.mp3")
@@ -443,5 +446,60 @@ import Testing
         pairs.add(old: private_ + "OLDER/Documents/Book/", new: plain + "NEW/Documents/Book/")
         #expect(pairs.newIDs == [plain + "NEW/Documents/Book/"])
         #expect(pairs.attestedOrder(of: plain + "OLDER/Documents/Book/") == nil)
+        #expect(PathRebaser.otherSpelling(of: plain + "X/") == private_ + "X/")
+        #expect(PathRebaser.otherSpelling(of: private_ + "X/") == plain + "X/")
+        #expect(PathRebaser.otherSpelling(of: "file:///Volumes/X/") == nil)
+    }
+
+    @Test func currentKeyInTheOtherSpellingIsKept() throws {
+        let plain = "file:///var/mobile/Containers/Data/Application/"
+        let private_ = "file:///private/var/mobile/Containers/Data/Application/"
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        // The SQL repair writes /var; the current generation, opened through a
+        // resolved bookmark, already saved progress under /private/var.
+        let old = private_ + "OLD/Documents/Solo/book.m4b"
+        let current = private_ + "NEW/Documents/Solo/book.m4b"
+        persistence.saveBookProgress(for: old, trackId: old, time: 42)
+        persistence.saveBookProgress(for: current, trackId: current, time: 7)
+
+        let outcome = ContainerMoveResumeRebase.run(
+            rekeys: [
+                ContainerPathRepair.Rekey(
+                    oldID: plain + "OLD/Documents/Solo/book.m4b",
+                    newID: plain + "NEW/Documents/Solo/book.m4b")
+            ],
+            defaults: suite.defaults, anchors: [])
+
+        #expect(outcome.movedKeys == 0)
+        #expect(outcome.skippedKeys == 1)
+        #expect(persistence.getBookProgress(for: current)?.time == 7)
+        #expect(persistence.getBookProgress(for: plain + "NEW/Documents/Solo/book.m4b") == nil)
+        #expect(persistence.getBookProgress(for: old)?.time == 42)
+    }
+
+    @Test func bothSpellingsOfTheWinningGenerationMove() throws {
+        let plain = "file:///var/mobile/Containers/Data/Application/"
+        let private_ = "file:///private/var/mobile/Containers/Data/Application/"
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        // One old generation wrote its progress through a resolved bookmark
+        // (/private/var) and its last track through the container APIs (/var).
+        let book = "OLD/Documents/Solo/book.m4b"
+        persistence.saveBookProgress(for: private_ + book, trackId: private_ + book, time: 42)
+        persistence.saveLastTrack(for: plain + book, trackId: plain + book)
+
+        let newID = plain + "NEW/Documents/Solo/book.m4b"
+        let outcome = ContainerMoveResumeRebase.run(
+            rekeys: [ContainerPathRepair.Rekey(oldID: plain + book, newID: newID)],
+            defaults: suite.defaults, anchors: [])
+
+        #expect(outcome.movedKeys == 2)
+        #expect(outcome.skippedKeys == 0)
+        #expect(persistence.getBookProgress(for: newID)?.time == 42)
+        #expect(persistence.getBookProgress(for: newID)?.trackId == newID)
+        #expect(persistence.getLastTrack(for: newID) == newID)
     }
 }
