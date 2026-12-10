@@ -1130,7 +1130,10 @@ final class PlayerModel {
                 let progress = self.persistence.getBookProgress(
                     for: bookURL.absoluteString, folderURL: self.persistenceFolderURL),
                 self.state.tracks.indices.contains(self.currentIndex),
-                progress.trackId == self.state.tracks[self.currentIndex].id,
+                // The saved id may predate an app-container move.
+                TrackIdentityMatcher.index(
+                    of: progress.trackId, in: self.state.tracks.map(\.id),
+                    folderURL: self.state.folderURL) == self.currentIndex,
                 progress.time.isFinite, progress.time >= 0,
                 self.absSyncRemoteItemID == nil || progress.time > 0
                     || self.persistenceFolderURL.flatMap({

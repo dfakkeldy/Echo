@@ -30,7 +30,10 @@ final class DatabaseService {
         let writer: DatabasePool
         let path: String
 
-        init(databaseURL: URL, token: DatabaseWorkToken? = nil) throws {
+        init(
+            databaseURL: URL, token: DatabaseWorkToken? = nil,
+            afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
+        ) throws {
             let open = Signposts.begin(Signposts.launch, "Launch.DatabaseOpen")
             var openFinished = false
             defer { if !openFinished { open.end() } }
@@ -64,11 +67,15 @@ final class DatabaseService {
             open.end()
             openFinished = true
             try token?.check()
+            var rekeys: [ContainerPathRepair.Rekey] = []
             if token != nil {
-                try ContainerPathRepair.runForLaunch(writer: writer)
+                try ContainerPathRepair.runForLaunch(writer: writer) { rekeys.append($0) }
             } else {
-                ContainerPathRepair.runIfNeeded(writer: writer)
+                ContainerPathRepair.runIfNeeded(writer: writer) { rekeys.append($0) }
             }
+            // State kept outside SQL (resume keys, playlist manifests) follows
+            // the re-keyed books before any view can restore from it.
+            afterContainerRepair?(rekeys)
             try token?.check()
             Logger(category: "DatabaseService").info(
                 "Database opened at \(path, privacy: .private)")
@@ -99,20 +106,28 @@ final class DatabaseService {
 
     /// Opens and repairs the database without blocking the UI or a cooperative
     /// executor thread. Callers must wait for this before exposing library views.
+    /// `afterContainerRepair` runs on the opening queue once the container-path
+    /// repair has finished, with the books it re-keyed (possibly none).
     static func openForLaunch(
         databaseURL: URL? = nil,
-        protection: DatabaseWorkProtection? = nil
+        protection: DatabaseWorkProtection? = nil,
+        afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
     ) async throws -> DatabaseService {
         if let protection {
             return try await protection.run(name: "database launch") {
-                try await openConnection(databaseURL: databaseURL, protection: protection)
+                try await openConnection(
+                    databaseURL: databaseURL, protection: protection,
+                    afterContainerRepair: afterContainerRepair)
             }
         }
-        return try await openConnection(databaseURL: databaseURL, protection: nil)
+        return try await openConnection(
+            databaseURL: databaseURL, protection: nil,
+            afterContainerRepair: afterContainerRepair)
     }
 
     private static func openConnection(
-        databaseURL: URL?, protection: DatabaseWorkProtection?
+        databaseURL: URL?, protection: DatabaseWorkProtection?,
+        afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)?
     ) async throws -> DatabaseService {
         try Task.checkCancellation()
         let url = try databaseURL ?? Self.databaseURL()
@@ -120,7 +135,12 @@ final class DatabaseService {
         let connection = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Connection, Error>) in
             openingQueue.async {
-                continuation.resume(with: Result { try Connection(databaseURL: url, token: token) })
+                continuation.resume(
+                    with: Result {
+                        try Connection(
+                            databaseURL: url, token: token,
+                            afterContainerRepair: afterContainerRepair)
+                    })
             }
         }
         // Let an in-flight SQLite transaction finish safely, but do not install

@@ -53,6 +53,15 @@ nonisolated enum ContainerPathRepair {
         }
     }
 
+    /// One re-keyed book: the stranded id and the current id its rows moved
+    /// to. Reported after the book's transaction commits, so callers outside
+    /// SQL (the app's UserDefaults resume keys and playlist manifests) can
+    /// follow the move.
+    nonisolated struct Rekey: Sendable, Equatable {
+        let oldID: String
+        let newID: String
+    }
+
     /// The anchors for this process's current containers. The app-group
     /// `File Provider Storage` root covers in-place opens recorded under the
     /// group container (device databases show track paths there); it is
@@ -77,13 +86,17 @@ nonisolated enum ContainerPathRepair {
 
     /// Entry point for database open: never throws — a failed repair must not
     /// take the database down with it. Returns the number of re-keyed rows.
+    /// `onRekeyed` runs once per committed re-key.
     @discardableResult
-    static func runIfNeeded(writer: DatabaseWriter) -> Int {
+    static func runIfNeeded(
+        writer: DatabaseWriter, onRekeyed: (Rekey) -> Void = { _ in }
+    ) -> Int {
         do {
             let repaired = try repairStrandedBooks(
                 writer: writer,
                 anchors: defaultAnchors(),
-                coversDirectory: FileLocations.libraryCoversDirectory)
+                coversDirectory: FileLocations.libraryCoversDirectory,
+                onRekeyed: onRekeyed)
             if repaired > 0 {
                 logger.notice("Re-keyed \(repaired, privacy: .public) container-stranded book(s).")
             }
@@ -98,11 +111,14 @@ nonisolated enum ContainerPathRepair {
     /// with only part of its container paths repaired. Other repair failures
     /// retain the existing best-effort policy.
     @discardableResult
-    static func runForLaunch(writer: DatabaseWriter) throws -> Int {
+    static func runForLaunch(
+        writer: DatabaseWriter, onRekeyed: (Rekey) -> Void = { _ in }
+    ) throws -> Int {
         do {
             return try repairStrandedBooks(
                 writer: writer, anchors: defaultAnchors(),
-                coversDirectory: FileLocations.libraryCoversDirectory)
+                coversDirectory: FileLocations.libraryCoversDirectory,
+                onRekeyed: onRekeyed)
         } catch {
             if error is DatabaseWorkDeferred { throw error }
             if let sqlite = error as? GRDB.DatabaseError,
@@ -128,6 +144,33 @@ nonisolated enum ContainerPathRepair {
             return candidate
         }
         return nil
+    }
+
+    /// The current id for a stranded container-managed `file://` id: its old
+    /// path is gone, its prefix is container-managed, and the rebased path
+    /// exists. Returns the anchor that rebased it; nil when any check fails.
+    /// The SQL repair and the app's resume-key rebase share these checks.
+    static func strandedRebase(
+        of id: String,
+        anchors: [Anchor],
+        fileManager: FileManager = .default
+    ) -> (newID: String, anchor: Anchor)? {
+        guard let url = URL(string: id), url.isFileURL else { return nil }
+        guard !fileManager.fileExists(atPath: url.path) else { return nil }
+        guard
+            let anchor = anchors.first(where: { id.range(of: $0.marker) != nil }),
+            let markerRange = id.range(of: anchor.marker),
+            // Only container-managed prefixes relocate. This keeps the
+            // repair from rebasing a foreign or unmounted-volume book that
+            // merely contains "/Documents/" (echo-cli against an arbitrary
+            // database, external drives) onto the operator's home folders.
+            id[..<markerRange.lowerBound].contains("/Containers/"),
+            let newID = rebasedID(id, anchors: anchors),
+            newID != id,
+            let newURL = URL(string: newID), newURL.isFileURL,
+            fileManager.fileExists(atPath: newURL.path)
+        else { return nil }
+        return (newID, anchor)
     }
 
     /// Tables carrying an `audiobook_id` column that moves with the book.
@@ -198,13 +241,15 @@ nonisolated enum ContainerPathRepair {
 
     /// Scans for stranded rows and re-keys them, one transaction per book so
     /// a single unrepairable row cannot abort — or permanently disable — the
-    /// repair of every other book.
+    /// repair of every other book. `onRekeyed` runs after each book's
+    /// transaction commits, never for a skipped or failed book.
     @discardableResult
     static func repairStrandedBooks(
         writer: DatabaseWriter,
         anchors: [Anchor],
         coversDirectory: URL? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        onRekeyed: (Rekey) -> Void = { _ in }
     ) throws -> Int {
         let interval = Signposts.begin(Signposts.launch, "Launch.ContainerRepair")
         defer { interval.end() }
@@ -217,29 +262,16 @@ nonisolated enum ContainerPathRepair {
         // metadata and the newest generation's metadata wins.
         var repairs: [(old: String, new: String, anchor: Anchor)] = []
         for id in ids {
-            guard let url = URL(string: id), url.isFileURL else { continue }
-            guard !fileManager.fileExists(atPath: url.path) else { continue }
-            guard
-                let anchor = anchors.first(where: { id.range(of: $0.marker) != nil }),
-                let markerRange = id.range(of: anchor.marker),
-                // Only container-managed prefixes relocate. This keeps the
-                // repair from rebasing a foreign or unmounted-volume book that
-                // merely contains "/Documents/" (echo-cli against an arbitrary
-                // database, external drives) onto the operator's home folders.
-                id[..<markerRange.lowerBound].contains("/Containers/"),
-                let newID = rebasedID(id, anchors: anchors),
-                newID != id,
-                let newURL = URL(string: newID), newURL.isFileURL,
-                fileManager.fileExists(atPath: newURL.path)
+            guard let rebase = strandedRebase(of: id, anchors: anchors, fileManager: fileManager)
             else { continue }
-            repairs.append((old: id, new: newID, anchor: anchor))
+            repairs.append((old: id, new: rebase.newID, anchor: rebase.anchor))
         }
         guard !repairs.isEmpty else { return 0 }
 
         var repaired = 0
         for repair in repairs {
             do {
-                try writer.write { db in
+                let didRekey = try writer.write { db -> Bool in
                     // Children reference audiobook.id and epub_block.id with
                     // immediate foreign keys; deferring lets parent and child
                     // keys move within one transaction in any order.
@@ -250,7 +282,7 @@ nonisolated enum ContainerPathRepair {
                         try Bool.fetchOne(
                             db, sql: "SELECT EXISTS(SELECT 1 FROM audiobook WHERE id = ?)",
                             arguments: [repair.old]) ?? false
-                    guard stillExists else { return }
+                    guard stillExists else { return false }
                     try rekey(
                         db,
                         old: repair.old,
@@ -258,8 +290,12 @@ nonisolated enum ContainerPathRepair {
                         anchor: repair.anchor,
                         coversDirectory: coversDirectory,
                         fileManager: fileManager)
-                    repaired += 1
+                    return true
                 }
+                // Counted only once the transaction has committed.
+                guard didRekey else { continue }
+                repaired += 1
+                onRekeyed(Rekey(oldID: repair.old, newID: repair.new))
             } catch {
                 logger.error(
                     "Skipping unrepairable stranded book: \(error.localizedDescription)")

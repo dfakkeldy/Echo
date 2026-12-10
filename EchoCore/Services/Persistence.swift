@@ -21,7 +21,7 @@ import os.log
 /// - SeeAlso: `AppGroupDefaults` for shared settings.
 struct Persistence {
     static let securityScopedBookmarkDefaultsKey = "EchoAudiobooks.selection.bookmark"
-    static let lastLibraryBookIDDefaultsKey = "EchoAudiobooks.library.lastBookID"
+    nonisolated static let lastLibraryBookIDDefaultsKey = "EchoAudiobooks.library.lastBookID"
 
     private let defaultsBox: SendableUserDefaultsBox
     private var defaults: UserDefaults { defaultsBox.defaults }
@@ -45,19 +45,39 @@ struct Persistence {
 
     // MARK: - Key generators (per-book — no cross-book collisions)
 
+    nonisolated static let progressKeyPrefix = "EchoAudiobooks.progress."
+    nonisolated static let speedKeyPrefix = "EchoAudiobooks.speed."
+    nonisolated static let loopModeKeyPrefix = "EchoAudiobooks.loopMode."
+    nonisolated static let lastTrackKeyPrefix = "EchoAudiobooks.lastTrack."
+    nonisolated static let pauseTimestampKeyPrefix = "EchoAudiobooks.pauseTimestamp."
+    nonisolated static let orderKeyPrefix = "order_"
+    nonisolated static let enabledKeyPrefix = "enabled_"
+    nonisolated static let bookmarksMigratedToSQLKeyPrefix = "Echo.bookmarksSQL."
+
+    /// Per-book keys whose suffix is an absolute `file://` URL string: a book
+    /// folder, a directly opened M4B, or (for chapter order and enabled
+    /// state) a track. `ContainerMoveResumeRebase` moves them when iOS moves
+    /// the app container. Legacy `bookmarks_` blobs are left alone: SQL owns
+    /// bookmarks, and `ContainerPathRepair` re-keys them there.
+    nonisolated static let containerScopedKeyPrefixes: [String] = [
+        progressKeyPrefix, speedKeyPrefix, loopModeKeyPrefix, lastTrackKeyPrefix,
+        pauseTimestampKeyPrefix, orderKeyPrefix, enabledKeyPrefix,
+        bookmarksMigratedToSQLKeyPrefix,
+    ]
+
     nonisolated static func progressKey(for folderKey: String) -> String {
-        "EchoAudiobooks.progress.\(folderKey)"
+        progressKeyPrefix + folderKey
     }
     private func progressKey(for folderKey: String) -> String {
         Self.progressKey(for: folderKey)
     }
-    private func speedKey(for title: String) -> String { "EchoAudiobooks.speed.\(title)" }
-    private func loopModeKey(for key: String) -> String { "EchoAudiobooks.loopMode.\(key)" }
+    private func speedKey(for title: String) -> String { Self.speedKeyPrefix + title }
+    private func loopModeKey(for key: String) -> String { Self.loopModeKeyPrefix + key }
     private func lastTrackKey(for folderKey: String) -> String {
-        "EchoAudiobooks.lastTrack.\(folderKey)"
+        Self.lastTrackKeyPrefix + folderKey
     }
     private func pauseTimestampKey(for folderKey: String) -> String {
-        "EchoAudiobooks.pauseTimestamp.\(folderKey)"
+        Self.pauseTimestampKeyPrefix + folderKey
     }
 
     // Legacy dictionary key constants (used only for one-time migration).
@@ -150,7 +170,7 @@ struct Persistence {
     // MARK: - Order & Enabled State
 
     func saveOrder(for key: String, ids: [String], tracks: [Track]? = nil, folderURL: URL? = nil) {
-        defaults.set(ids, forKey: "order_\(key)")
+        defaults.set(ids, forKey: Self.orderKeyPrefix + key)
         if let url = folderURL, let tracks {
             PlaylistManifestService.updateTrackOrder(folderURL: url, tracks: tracks)
         }
@@ -162,11 +182,11 @@ struct Persistence {
         {
             return manifest.tracks.map { url.appending(path: $0.file).absoluteString }
         }
-        return defaults.stringArray(forKey: "order_\(key)")
+        return defaults.stringArray(forKey: Self.orderKeyPrefix + key)
     }
 
     func saveEnabledState(for key: String, states: [String: Bool], folderURL: URL? = nil) {
-        defaults.set(states, forKey: "enabled_\(key)")
+        defaults.set(states, forKey: Self.enabledKeyPrefix + key)
         if let url = folderURL {
             PlaylistManifestService.updateEnabledStates(folderURL: url, states: states)
         }
@@ -182,7 +202,7 @@ struct Persistence {
                 }
             )
         }
-        return defaults.dictionary(forKey: "enabled_\(key)") as? [String: Bool]
+        return defaults.dictionary(forKey: Self.enabledKeyPrefix + key) as? [String: Bool]
     }
 
     // MARK: - Book Progress
@@ -439,11 +459,11 @@ struct Persistence {
     }
 
     func bookmarksMigratedToSQL(for key: String) -> Bool {
-        defaults.bool(forKey: "Echo.bookmarksSQL." + key)
+        defaults.bool(forKey: Self.bookmarksMigratedToSQLKeyPrefix + key)
     }
 
     func markBookmarksMigratedToSQL(for key: String) {
-        defaults.set(true, forKey: "Echo.bookmarksSQL." + key)
+        defaults.set(true, forKey: Self.bookmarksMigratedToSQLKeyPrefix + key)
     }
 
     func loadBookmarks(for key: String, folderURL: URL? = nil) -> [Bookmark] {
