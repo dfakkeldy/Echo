@@ -1219,6 +1219,31 @@ final class MacPlayerModel {
         updateNowPlaying()
     }
 
+    /// The quit flush (C-10.11). `MacTerminationCoordinator` calls this
+    /// synchronously from `applicationShouldTerminate`, before AppKit gets an
+    /// answer: it pauses playback, writes the resume checkpoint and, for an
+    /// Audiobookshelf book, the durable pending progress record (C-3b).
+    ///
+    /// - Returns: The push to attempt while AppKit waits, or `nil` when there is
+    ///   nothing to send (no book loaded, not an Audiobookshelf book, or no
+    ///   trusted position yet). A record the push does not deliver stays on
+    ///   disk; the next launch retries it through
+    ///   `retryPendingABSProgressIfNeeded()`.
+    func prepareForTermination() -> MacTerminationCoordinator.Push? {
+        guard let player else { return nil }
+        player.pause()
+        isPlaying = false
+        // While a seek is in flight (for example the launch's checkpoint
+        // restore), `currentTime` still holds the pre-seek value, often 0. Keep
+        // the last completed checkpoint instead of overwriting it with that.
+        if !absRestorePending {
+            persistResumeState()
+        }
+        guard let key = persistPendingABSProgress(force: true) else { return nil }
+        let coordinator = ensureABSProgressPushCoordinator()
+        return { _ = await coordinator.flush(key: key) }
+    }
+
     @discardableResult
     private func startLibraryRootScope(url: URL) -> Bool {
         if hasLibraryRootScope {
@@ -1554,7 +1579,8 @@ final class MacPlayerModel {
         }
         interval.end()
         if case .failed = result {
-            MacCaptureFeedback.present(result, context: .screenOn, earcon: { _ in }, capsule: { _ in })
+            MacCaptureFeedback.present(
+                result, context: .screenOn, earcon: { _ in }, capsule: { _ in })
         }
     }
     // MARK: Bookmarks (shared BookmarkStore)

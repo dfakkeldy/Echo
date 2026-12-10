@@ -64,6 +64,9 @@ struct Echo_macOSApp: App {
         _databaseOpenFailure = State(initialValue: launchDatabase.failureMessage)
         _settings = State(initialValue: settings)
         _batchService = State(initialValue: batchService)
+        // The delegate is built by SwiftUI, so it cannot take the player through
+        // its initializer. Quit flushes this player's progress (C-10.11).
+        MacAppDelegate.player = player
         NotificationCenter.default.addObserver(
             forName: NSApplication.didFinishLaunchingNotification,
             object: nil,
@@ -607,6 +610,17 @@ private struct MacMainWindowActivator: NSViewRepresentable {
 }
 
 private final class MacAppDelegate: NSObject, NSApplicationDelegate {
+    /// The app's player, set once in `Echo_macOSApp.init`, so that quitting can
+    /// flush its progress (C-10.11).
+    @MainActor static weak var player: MacPlayerModel?
+
+    /// Quit sequencing (C-10.11): writes the resume checkpoint and the pending
+    /// Audiobookshelf record synchronously, then gives the push up to one
+    /// second before AppKit finishes quitting.
+    @MainActor private lazy var termination = MacTerminationCoordinator(
+        flush: { MacAppDelegate.player?.prepareForTermination() },
+        reply: { NSApp.reply(toApplicationShouldTerminate: true) })
+
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -624,8 +638,15 @@ private final class MacAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// AppKit gives no time for async work after `applicationWillTerminate`, so
+    /// the quit flush happens here. With nothing to push the app quits at once;
+    /// otherwise AppKit waits until the push ends or the deadline passes.
+    @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        .terminateNow
+        switch termination.shouldTerminate() {
+        case .terminateNow: return .terminateNow
+        case .terminateLater: return .terminateLater
+        }
     }
 
     @MainActor
