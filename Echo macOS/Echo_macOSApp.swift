@@ -22,8 +22,14 @@ struct Echo_macOSApp: App {
     @State private var settings: SettingsManager
     @State private var transcriptionManager: TranscriptionManager
     @State private var transcriptStore: TranscriptStore
-    /// Shared database — falls back to in-memory if the App Group DB is unavailable.
+    /// Shared database. When the Release launch cannot open the on-disk library,
+    /// this holds a placeholder in-memory store and `databaseOpenFailure` is set
+    /// (C-10.10).
     @State private var dbService: DatabaseService
+    /// Why the on-disk library did not open at launch. While set, the main
+    /// window shows `MacDatabaseOpenErrorView` instead of the library, and the
+    /// commands that would write to the placeholder store are disabled.
+    @State private var databaseOpenFailure: String?
     @State private var lastOpenToken: UUID = UUID()
 
     // WS-12: Anki export state
@@ -47,13 +53,15 @@ struct Echo_macOSApp: App {
         let player = MacPlayerModel()
         let transcriptionManager = TranscriptionManager()
         let transcriptStore = TranscriptStore()
-        let db = Self.makeLaunchDatabase()
+        let launchDatabase = Self.makeLaunchDatabase()
+        let db = launchDatabase.database
         let settings = SettingsManager()
         let batchService = MacBatchProcessingService(dbService: db, settings: settings)
         _player = State(initialValue: player)
         _transcriptionManager = State(initialValue: transcriptionManager)
         _transcriptStore = State(initialValue: transcriptStore)
         _dbService = State(initialValue: db)
+        _databaseOpenFailure = State(initialValue: launchDatabase.failureMessage)
         _settings = State(initialValue: settings)
         _batchService = State(initialValue: batchService)
         NotificationCenter.default.addObserver(
@@ -70,81 +78,100 @@ struct Echo_macOSApp: App {
 
     var body: some Scene {
         Window("Echo AudioBooks", id: "main") {
-            MacTriPaneView()
-                .environment(player)
-                .environment(transcriptionManager)
-                .environment(transcriptStore)
-                .environment(dbService)
-                .environment(settings)
-                .environment(batchService)
-                .preferredColorScheme(Self.colorScheme(for: settings.appAppearance))
-                .tint(Self.tintColor(for: settings.themeColor))
-                .customFont(.body, appFont: settings.appFont)
+            if let databaseOpenFailure {
+                // C-10.10: the on-disk library did not open. Show the error in
+                // place of the library, so the launch restore, the batch resume
+                // and every capture stay off the placeholder store. The library
+                // (and the `.task` wiring below) appears only once a retry works.
+                MacDatabaseOpenErrorView(
+                    message: databaseOpenFailure,
+                    onRetry: { retryDatabaseOpen() },
+                    onQuit: { NSApp.terminate(nil) }
+                )
                 .frame(minWidth: 900, minHeight: 560)
                 .background(MacMainWindowActivator())
                 .onAppear {
                     launchInterval?.end()
                     launchInterval = nil
                 }
-                // Restore after the window exists so startup cannot block launch/quit handling.
-                .task {
-                    player.restoreLastFileAfterLaunch()
-                    MetricKitDiagnosticsController.shared.start()
-                    batchService.resumeOnLaunch()
-                }
-                .onChange(of: player.openFileRequestToken) { _, newValue in
-                    if newValue != lastOpenToken {
-                        lastOpenToken = newValue
-                        showOpenPanel()
+            } else {
+                MacTriPaneView()
+                    .environment(player)
+                    .environment(transcriptionManager)
+                    .environment(transcriptStore)
+                    .environment(dbService)
+                    .environment(settings)
+                    .environment(batchService)
+                    .preferredColorScheme(Self.colorScheme(for: settings.appAppearance))
+                    .tint(Self.tintColor(for: settings.themeColor))
+                    .customFont(.body, appFont: settings.appFont)
+                    .frame(minWidth: 900, minHeight: 560)
+                    .background(MacMainWindowActivator())
+                    .onAppear {
+                        launchInterval?.end()
+                        launchInterval = nil
                     }
-                }
-                // The reader's idle-state "Narrate an EPUB" nudge routes here so
-                // it reuses the same picker as the Batch ▸ "Narrate Documents…" command.
-                .onReceive(NotificationCenter.default.publisher(for: .requestNarrateEPUBs)) { _ in
-                    narrateEPUBs()
-                }
-                // The main window's batch-activity strip opens the same sheet
-                // as ⌘⇧B rather than presenting its own copy.
-                .onReceive(NotificationCenter.default.publisher(for: .requestBatchQueue)) { _ in
-                    showBatchQueue = true
-                }
-                // WS-12 sheets
-                .sheet(isPresented: $showBatchQueue) {
-                    MacBatchQueueView()
-                        .environment(batchService)
-                        .environment(player)
-                }
-                // Every sheet below must be handed the services it needs
-                // explicitly. A `.sheet` inherits the environment that exists
-                // where its modifier is attached, and these modifiers sit
-                // *outside* the `.environment(...)` writes applied to
-                // MacTriPaneView above — so sheet content sees none of them, and
-                // an environment-observable read inside one traps the moment the
-                // sheet opens. MacSheetEnvironmentInjectionTests enforces this.
-                .sheet(isPresented: $showAnkiExport) {
-                    MacAnkiExportView(dbService: dbService)
-                }
-                .sheet(isPresented: $showAudioExport) {
-                    if let id = player.audiobookID, let db = player.dbService?.writer {
-                        MacAudioExportView(
-                            audiobookID: id,
-                            bookTitle: player.currentTitle,
-                            databaseWriter: db,
-                            settings: settings)
+                    // Restore after the window exists so startup cannot block launch/quit handling.
+                    .task {
+                        player.restoreLastFileAfterLaunch()
+                        MetricKitDiagnosticsController.shared.start()
+                        batchService.resumeOnLaunch()
                     }
-                }
-                .sheet(isPresented: $showVideoExport) {
-                    if let id = player.audiobookID, let db = player.dbService?.writer {
-                        MacVideoExportView(
-                            audiobookID: id,
-                            bookTitle: player.currentTitle,
-                            databaseWriter: db,
-                            settings: settings)
+                    .onChange(of: player.openFileRequestToken) { _, newValue in
+                        if newValue != lastOpenToken {
+                            lastOpenToken = newValue
+                            showOpenPanel()
+                        }
                     }
-                }
-                .sheet(isPresented: $showArticleWorkshop) {
-                    MacArticleWorkshopView(db: dbService, settings: settings)
-                }
+                    // The reader's idle-state "Narrate an EPUB" nudge routes here so
+                    // it reuses the same picker as the Batch ▸ "Narrate Documents…" command.
+                    .onReceive(NotificationCenter.default.publisher(for: .requestNarrateEPUBs)) {
+                        _ in
+                        narrateEPUBs()
+                    }
+                    // The main window's batch-activity strip opens the same sheet
+                    // as ⌘⇧B rather than presenting its own copy.
+                    .onReceive(NotificationCenter.default.publisher(for: .requestBatchQueue)) { _ in
+                        showBatchQueue = true
+                    }
+                    // WS-12 sheets
+                    .sheet(isPresented: $showBatchQueue) {
+                        MacBatchQueueView()
+                            .environment(batchService)
+                            .environment(player)
+                    }
+                    // Every sheet below must be handed the services it needs
+                    // explicitly. A `.sheet` inherits the environment that exists
+                    // where its modifier is attached, and these modifiers sit
+                    // *outside* the `.environment(...)` writes applied to
+                    // MacTriPaneView above — so sheet content sees none of them, and
+                    // an environment-observable read inside one traps the moment the
+                    // sheet opens. MacSheetEnvironmentInjectionTests enforces this.
+                    .sheet(isPresented: $showAnkiExport) {
+                        MacAnkiExportView(dbService: dbService)
+                    }
+                    .sheet(isPresented: $showAudioExport) {
+                        if let id = player.audiobookID, let db = player.dbService?.writer {
+                            MacAudioExportView(
+                                audiobookID: id,
+                                bookTitle: player.currentTitle,
+                                databaseWriter: db,
+                                settings: settings)
+                        }
+                    }
+                    .sheet(isPresented: $showVideoExport) {
+                        if let id = player.audiobookID, let db = player.dbService?.writer {
+                            MacVideoExportView(
+                                audiobookID: id,
+                                bookTitle: player.currentTitle,
+                                databaseWriter: db,
+                                settings: settings)
+                        }
+                    }
+                    .sheet(isPresented: $showArticleWorkshop) {
+                        MacArticleWorkshopView(db: dbService, settings: settings)
+                    }
+            }
         }
         .defaultLaunchBehavior(.presented)
         .commands {
@@ -189,6 +216,7 @@ struct Echo_macOSApp: App {
                     showArticleWorkshop = true
                 }
                 .keyboardShortcut("w", modifiers: [.command, .option])
+                .disabled(databaseOpenFailure != nil)
 
                 Divider()
 
@@ -206,6 +234,7 @@ struct Echo_macOSApp: App {
                     showBatchQueue = true
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(databaseOpenFailure != nil)
 
                 Button("Add Folder to Queue…") {
                     if let folder = chooseBatchFolder() {
@@ -213,11 +242,13 @@ struct Echo_macOSApp: App {
                     }
                 }
                 .keyboardShortcut("b", modifiers: [.command, .option])
+                .disabled(databaseOpenFailure != nil)
 
                 Button("Narrate Documents…") {
                     narrateEPUBs()
                 }
                 .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(databaseOpenFailure != nil)
             }
 
             CommandMenu("Playback") {
@@ -323,6 +354,7 @@ struct Echo_macOSApp: App {
                     showAnkiExport = true
                 }
                 .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(databaseOpenFailure != nil)
             }
         }
 
@@ -480,8 +512,9 @@ struct Echo_macOSApp: App {
         ThemeColor(rawValue: themeColor)?.color ?? .accentColor
     }
 
-    /// In-memory database used as a safe fallback when the shared App Group
-    /// database cannot be initialised (first launch, no entitlements, etc.).
+    /// In-memory database for DEBUG builds, and the placeholder store behind the
+    /// launch error screen when the on-disk library does not open (C-10.10). In
+    /// Release it is never presented as the library.
     ///
     /// A single attempt — the previous `(try? …) ?? (try! …)` form repeated the
     /// identical initializer, so the `try!` could only ever crash with the same
@@ -498,24 +531,45 @@ struct Echo_macOSApp: App {
         }
     }
 
-    private static func makeLaunchDatabase() -> DatabaseService {
+    /// Opens the library for launch. In Release a failed on-disk open no longer
+    /// falls back silently to an in-memory store: the selection carries the
+    /// failure, and the main window shows it instead of the library (C-10.10).
+    private static func makeLaunchDatabase() -> MacLaunchDatabase.Selection {
         #if PERF_FIXTURES
             if PerformanceFixtures.argumentIsPresent {
                 do {
                     guard let fixture = try PerformanceFixtures.stagedDatabase() else {
                         preconditionFailure("Missing performance database")
                     }
-                    return try DatabaseService(databaseURL: fixture)
+                    return MacLaunchDatabase.Selection(
+                        database: try DatabaseService(databaseURL: fixture), failureMessage: nil)
                 } catch {
                     preconditionFailure("Cannot open performance database: \(error)")
                 }
             }
         #endif
         #if DEBUG
-            return makeInMemoryDB()
+            return MacLaunchDatabase.Selection(database: makeInMemoryDB(), failureMessage: nil)
         #else
-            return (try? DatabaseService()) ?? makeInMemoryDB()
+            return MacLaunchDatabase.select(
+                openLibrary: { try DatabaseService() }, makePlaceholder: { makeInMemoryDB() })
         #endif
+    }
+
+    /// The error screen's Try Again (C-10.10). On success the on-disk library
+    /// replaces the placeholder store, with a batch queue built on it, and the
+    /// main window switches to the library. The placeholder's batch service was
+    /// never resumed and its commands were disabled, so it holds no work.
+    private func retryDatabaseOpen() {
+        let retry = MacLaunchDatabase.select(
+            openLibrary: { try DatabaseService() }, makePlaceholder: { dbService })
+        guard retry.failureMessage == nil else {
+            databaseOpenFailure = retry.failureMessage
+            return
+        }
+        dbService = retry.database
+        batchService = MacBatchProcessingService(dbService: retry.database, settings: settings)
+        databaseOpenFailure = nil
     }
 }
 
