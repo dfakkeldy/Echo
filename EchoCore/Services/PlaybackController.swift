@@ -338,7 +338,6 @@ final class PlaybackController {
             state.pauseTimestamp = Date()
         }
 
-        coordinator_endBackgroundTask?()
         coordinator_persistAndSync?(true)
         coordinator_playStateChanged?(
             reason == .narrationQueueWait ? .waitingForNarration : .paused)
@@ -350,6 +349,7 @@ final class PlaybackController {
             coordinator_saveProgress?(
                 folder, state.tracks[state.currentIndex].id, audioEngine.currentTime)
         }
+        coordinator_endBackgroundTask?()
     }
 
     func togglePlayPause() {

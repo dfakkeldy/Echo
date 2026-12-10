@@ -55,10 +55,13 @@ final class PlayerLoadingCoordinator {
     @ObservationIgnored var onResetBookmarkCheckSecond: (() -> Void)?
     @ObservationIgnored var onConfigureContinuousAlignment: (() -> Void)?
     @ObservationIgnored var onPendingLocalRestoreFinished: (() -> Void)?
+    @ObservationIgnored var onPendingRemoteRestoreFinished: (() -> Void)?
     @ObservationIgnored var canApplyPendingBookTimeSeek: (() -> Bool)?
     @ObservationIgnored var onTrackConfigured: (() -> Void)?
     @ObservationIgnored var savesTrackSelectionSeparately: (() -> Bool)?
     @ObservationIgnored var canSavePlaybackProgress: (() -> Bool)?
+    @ObservationIgnored var onSaveBookProgress:
+        ((String, String, TimeInterval, URL?, ResumeCheckpoint.Reason) -> Void)?
     @ObservationIgnored var onSavedPlaybackProgress: (() -> Void)?
     @ObservationIgnored var onPlaybackQueueMutation: (() -> Void)?
 
@@ -92,9 +95,15 @@ final class PlayerLoadingCoordinator {
         {
             let oldTrackId = state.tracks[state.currentIndex].id
             let oldTime = state.bookTime(forCurrentTrackOffset: audioEngine.currentTime)
-            persistence.saveBookProgress(
-                for: oldBookURL.absoluteString, trackId: oldTrackId, time: oldTime,
-                folderURL: state.persistenceFolderURL)
+            if let onSaveBookProgress {
+                onSaveBookProgress(
+                    oldBookURL.absoluteString, oldTrackId, oldTime,
+                    state.persistenceFolderURL, .bookSwitch)
+            } else {
+                persistence.saveBookProgress(
+                    for: oldBookURL.absoluteString, trackId: oldTrackId, time: oldTime,
+                    folderURL: state.persistenceFolderURL)
+            }
             onSavedPlaybackProgress?()
         }
 
@@ -661,7 +670,11 @@ final class PlayerLoadingCoordinator {
                 self?.audioEngine?.playImmediately(atRate: self?.playbackController?.speed ?? 1.0)
                 self?.playbackController?.applySpeedToCurrentItem()
             }
-            if !wasRemote { self?.onPendingLocalRestoreFinished?() }
+            if wasRemote {
+                self?.onPendingRemoteRestoreFinished?()
+            } else {
+                self?.onPendingLocalRestoreFinished?()
+            }
         }
     }
 
@@ -818,9 +831,15 @@ final class PlayerLoadingCoordinator {
         else { return }
         let time = state.bookTime(forCurrentTrackOffset: audioEngine.currentTime)
         guard time > 0 else { return }
-        persistence.saveBookProgress(
-            for: bookURL.absoluteString, trackId: state.tracks[state.currentIndex].id, time: time,
-            folderURL: state.persistenceFolderURL)
+        if let onSaveBookProgress {
+            onSaveBookProgress(
+                bookURL.absoluteString, state.tracks[state.currentIndex].id, time,
+                state.persistenceFolderURL, .trackChange)
+        } else {
+            persistence.saveBookProgress(
+                for: bookURL.absoluteString, trackId: state.tracks[state.currentIndex].id, time: time,
+                folderURL: state.persistenceFolderURL)
+        }
         onSavedPlaybackProgress?()
     }
 

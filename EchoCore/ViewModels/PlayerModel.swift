@@ -292,6 +292,7 @@ final class PlayerModel {
     var isPlaying: Bool { state.isPlaying }
     var playbackError: PlaybackErrorNotice? { state.playbackError }
     func dismissPlaybackError() { state.playbackError = nil }
+    var resumeCheckpointError: String? { state.resumeCheckpointError }
     var currentTitle: String { state.currentTitle }
     var currentSubtitle: String {
         state.currentSubtitle.applyingChapterTruncation(
@@ -810,6 +811,11 @@ final class PlayerModel {
     // MARK: - Security-scoped access (delegated to SecurityScopeManager)
 
     let persistence = Persistence()
+    @ObservationIgnored var resumeCheckpointPolicy = ResumeCheckpointPolicy()
+    @ObservationIgnored var resumeCheckpointWriter: ResumeCheckpointWriter
+    @ObservationIgnored var resumeCheckpointWallClock: () -> TimeInterval = {
+        ProcessInfo.processInfo.systemUptime
+    }
     let securityScope = SecurityScopeManager()
 
     /// Current app-level output gain in dB, used for watch crown volume control.
@@ -885,6 +891,8 @@ final class PlayerModel {
 
         playlistManager = PlaylistManager(state: playbackController.state, persistence: persistence)
         transcriptService = TranscriptService(state: playbackController.state)
+        resumeCheckpointWriter = ResumeCheckpointWriter(
+            writeCheckpoint: persistence.makeProgressWriter())
         playbackController.delegate = self
 
         watchSyncManager.onMessage = { [weak self] message, reply in
@@ -1058,15 +1066,21 @@ final class PlayerModel {
             self?.progressPresenter.updateProgress()
         }
         chapterLoadingCoordinator.onComputeWordClouds = { [weak self] in self?.computeWordClouds() }
+        chapterLoadingCoordinator.onChapterChanged = { [weak self] chapterIndex in
+            self?.handleChapterChangedForResumeCheckpoint(chapterIndex: chapterIndex)
+        }
         chapterLoadingCoordinator.onDurationLoaded = { [weak self] seconds in
             guard let self else { return }
             self.state.absRestoreComplete = true
             if self.deepLinkHandler.pendingSeekTime != nil {
+                self.seedResumeCheckpointBaseline()
                 if let action = self.deepLinkHandler.applyPendingSeekIfPossible(
                     isItemLoaded: self.audioEngine.isItemLoaded), case .seek(let time) = action
                 {
                     self.seek(toSeconds: time)
                 }
+                self.reconcileABSProgressOnLoad()
+                return
             } else if let pending = self.state.pendingBookTimeSeek {
                 if self.state.tracks.indices.contains(self.currentIndex),
                     let offset = self.state.trackOffset(
@@ -1077,9 +1091,26 @@ final class PlayerModel {
                     let wasRemote = self.state.pendingBookTimeSeekSuppressesProgressPush
                     self.state.pendingBookTimeSeek = nil
                     self.state.pendingBookTimeSeekSuppressesProgressPush = false
+                    self.suspendResumeCheckpointsForRestore()
                     self.playbackController.seek(toSeconds: offset, chosenByUser: false) {
                         [weak self] in
-                        if !wasRemote { self?.reconcileABSProgressOnLoad() }
+                        guard let self else { return }
+                        self.seedResumeCheckpointBaseline()
+                        if wasRemote {
+                            if let bookURL = self.state.activeBookURL,
+                                self.state.tracks.indices.contains(self.currentIndex)
+                            {
+                                self.saveForcedResumeCheckpoint(
+                                    bookID: bookURL.absoluteString,
+                                    trackID: self.state.tracks[self.currentIndex].id,
+                                    bookTime: self.cumulativePlaybackTime,
+                                    folderURL: self.state.persistenceFolderURL,
+                                    reason: .seek,
+                                    synchronous: false)
+                            }
+                        } else {
+                            self.reconcileABSProgressOnLoad()
+                        }
                     }
                 }
                 return
@@ -1107,14 +1138,18 @@ final class PlayerModel {
                     self.state.pendingBookTimeSeekSuppressesProgressPush = false
                     return
                 } else if savedTime < seconds {
+                    self.suspendResumeCheckpointsForRestore()
                     self.playbackController.seek(toSeconds: savedTime, chosenByUser: false) {
                         [weak self] in
-                        self?.reconcileABSProgressOnLoad()
+                        guard let self else { return }
+                        self.seedResumeCheckpointBaseline()
+                        self.reconcileABSProgressOnLoad()
                     }
                     return
                 }
             }
 
+            self.seedResumeCheckpointBaseline()
             self.reconcileABSProgressOnLoad()
         }
 
@@ -1160,12 +1195,29 @@ final class PlayerModel {
             self?.configureContinuousAlignment()
         }
         playerLoadingCoordinator.onPendingLocalRestoreFinished = { [weak self] in
+            self?.seedResumeCheckpointBaseline()
             self?.reconcileABSProgressOnLoad()
+        }
+        playerLoadingCoordinator.onPendingRemoteRestoreFinished = { [weak self] in
+            guard let self else { return }
+            self.seedResumeCheckpointBaseline()
+            if let bookURL = self.state.activeBookURL,
+                self.state.tracks.indices.contains(self.currentIndex)
+            {
+                self.saveForcedResumeCheckpoint(
+                    bookID: bookURL.absoluteString,
+                    trackID: self.state.tracks[self.currentIndex].id,
+                    bookTime: self.cumulativePlaybackTime,
+                    folderURL: self.state.persistenceFolderURL,
+                    reason: .seek,
+                    synchronous: false)
+            }
         }
         playerLoadingCoordinator.canApplyPendingBookTimeSeek = { [weak self] in
             self?.canApplyPendingABSBookTimeSeek != false
         }
         playerLoadingCoordinator.onTrackConfigured = { [weak self] in
+            self?.suspendResumeCheckpointsForRestore()
             self?.refreshABSSyncIdentity()
         }
         // An ABS checkpoint must write the track and position together.
@@ -1174,6 +1226,16 @@ final class PlayerModel {
         }
         playerLoadingCoordinator.canSavePlaybackProgress = { [weak self] in
             self?.canSaveABSCheckpoint != false
+        }
+        playerLoadingCoordinator.onSaveBookProgress = {
+            [weak self] bookID, trackID, bookTime, folderURL, reason in
+            self?.saveForcedResumeCheckpoint(
+                bookID: bookID,
+                trackID: trackID,
+                bookTime: bookTime,
+                folderURL: folderURL,
+                reason: reason,
+                synchronous: true)
         }
         playerLoadingCoordinator.onSavedPlaybackProgress = { [weak self] in
             guard self?.state.pendingBookTimeSeekSuppressesProgressPush != true else {
@@ -1228,6 +1290,7 @@ final class PlayerModel {
             self.updateNowPlayingInfo(isPaused: !self.isPlaying)
             self.sessionRecorder?.yield(
                 .seeked(toPosition: self.audioEngine.currentTime, at: Date()))
+            self.handleSeekCompletedForResumeCheckpoint()
         }
         playbackController.coordinator_persistSpeed = { [weak self] key, speed in
             self?.persistence.saveSpeed(
@@ -1262,15 +1325,18 @@ final class PlayerModel {
         }
         playbackController.coordinator_saveProgress = { [weak self] folder, trackId, time in
             guard let self, self.canSaveABSCheckpoint else { return }
-            let checkpoint = Signposts.begin(Signposts.player, "ResumeCheckpoint")
             let bookTime = self.state.bookTime(forCurrentTrackOffset: time)
-            self.persistence.saveBookProgress(
-                for: folder, trackId: trackId, time: bookTime,
-                folderURL: self.persistenceFolderURL)
-            checkpoint.end()
+            self.saveForcedResumeCheckpoint(
+                bookID: folder,
+                trackID: trackId,
+                bookTime: bookTime,
+                folderURL: self.persistenceFolderURL,
+                reason: .pause,
+                synchronous: true)
             self.maybePushABSProgress()
         }
         playbackController.coordinator_stopSecurityScope = { [weak self] in
+            self?.resumeCheckpointWriter.flush()
             self?.stopCurrentFileSecurityScopeIfNeeded()
         }
         playbackController.coordinator_handleChapterEndSleepTimer = { [weak self] in
@@ -1445,9 +1511,13 @@ final class PlayerModel {
             let bookURL = state.activeBookURL,
             state.tracks.indices.contains(state.currentIndex)
         {
-            persistence.saveBookProgress(
-                for: bookURL.absoluteString, trackId: state.tracks[state.currentIndex].id,
-                time: cumulativePlaybackTime, folderURL: state.persistenceFolderURL)
+            saveForcedResumeCheckpoint(
+                bookID: bookURL.absoluteString,
+                trackID: state.tracks[state.currentIndex].id,
+                bookTime: cumulativePlaybackTime,
+                folderURL: state.persistenceFolderURL,
+                reason: .background,
+                synchronous: true)
             persistence.savePauseTimestamp(state.pauseTimestamp, for: bookURL.absoluteString)
             maybePushABSProgress(force: true)
         }

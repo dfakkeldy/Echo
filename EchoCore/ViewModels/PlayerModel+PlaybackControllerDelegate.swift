@@ -9,6 +9,7 @@ extension PlayerModel: PlaybackControllerDelegate {
         autoreleasepool {
             updateCurrentChapterFromPlayerTime()
             updateProgressFromPlayer()
+            handlePlaybackTickForResumeCheckpoint()
             artworkCoordinator.updateCurrentDisplayArtwork(at: currentTime)
             playbackController.enforceEnabledState()
             playbackController.applyChapterLoopIfNeeded()
