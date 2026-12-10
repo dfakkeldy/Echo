@@ -18,8 +18,9 @@ import OSLog
 /// would strand the keys for good, so each run also derives old-to-new pairs
 /// from the stale keys themselves with the SQL repair's own checks
 /// (`ContainerPathRepair.strandedRebase`): a container-managed prefix, a
-/// missing old path and an existing rebased path. The pass is idempotent and
-/// never overwrites a value already stored under the current key.
+/// missing old path and an existing rebased path. The pass is idempotent: a
+/// book whose current id already holds any per-book key keeps its own state,
+/// so once one generation has moved, later launches move nothing more.
 nonisolated enum ContainerMoveResumeRebase {
     private static let logger = Logger(category: "ContainerMoveResumeRebase")
 
@@ -130,8 +131,21 @@ nonisolated enum ContainerMoveResumeRebase {
             // A generation is one old container, in either spelling.
             generations[newID, default: []].insert(PathRebaser.canonical(stale.id))
         }
+        // The current generation is a generation too, and it always wins. A
+        // book whose current id already holds any per-book key, in either
+        // spelling of the container, keeps its own state and takes nothing
+        // from a stale generation. This is also what lets the pass settle:
+        // once the winner's keys have moved, the losers' keys stay put on
+        // every later launch instead of filling the gaps one by one.
+        let current = Set(
+            generations.keys.filter { newID in
+                let ids = [newID, PathRebaser.otherSpelling(of: newID)].compactMap { $0 }
+                return prefixes.contains { prefix in
+                    ids.contains { defaults.object(forKey: prefix + $0) != nil }
+                }
+            })
         var winners: [String: String] = [:]
-        for (newID, generationIDs) in generations {
+        for (newID, generationIDs) in generations where !current.contains(newID) {
             let ranked = generationIDs.map { id in
                 let paused = [id, PathRebaser.otherSpelling(of: id)].compactMap { $0 }
                     .compactMap {
@@ -147,7 +161,14 @@ nonisolated enum ContainerMoveResumeRebase {
             }
             winners[newID] = ranked.max(by: { $0.rank < $1.rank })?.id
         }
-        for stale in staleKeys {
+        // Both spellings of the winning generation can hold the same key.
+        // The SQL repair's `/var` spelling moves first and wins, because that
+        // is the id Library and CarPlay open the book by.
+        let moveOrder = staleKeys.sorted { lhs, rhs in
+            (lhs.id == PathRebaser.canonical(lhs.id) ? 0 : 1, lhs.key)
+                < (rhs.id == PathRebaser.canonical(rhs.id) ? 0 : 1, rhs.key)
+        }
+        for stale in moveOrder {
             guard let newID = pairs.rebased(stale.id),
                 winners[newID] == PathRebaser.canonical(stale.id)
             else {
@@ -155,12 +176,7 @@ nonisolated enum ContainerMoveResumeRebase {
                 continue
             }
             let newKey = stale.prefix + newID
-            // The current generation may already have written this key, in
-            // either spelling of the container; keep both values then.
-            let alternateKey = PathRebaser.otherSpelling(of: newID).map { stale.prefix + $0 }
-            guard defaults.object(forKey: newKey) == nil,
-                alternateKey.map({ defaults.object(forKey: $0) == nil }) ?? true
-            else {
+            guard defaults.object(forKey: newKey) == nil else {
                 outcome.skippedKeys += 1
                 continue
             }

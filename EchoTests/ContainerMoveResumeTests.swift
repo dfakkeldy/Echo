@@ -409,8 +409,42 @@ import Testing
         #expect(progress.trackId == new + "02.m4a")
         #expect(persistence.getBookProgress(for: older)?.time == 300)
         // Only the winning generation's keys move: the older generation's
-        // pause time does not land beside the live generation's progress.
+        // pause time does not land beside the live generation's progress,
+        // on this launch or the next one.
         #expect(persistence.getPauseTimestamp(for: new) == nil)
+        let again = ContainerMoveResumeRebase.run(
+            rekeys: [], defaults: suite.defaults, anchors: container.anchors)
+        #expect(again.movedKeys == 0)
+        #expect(persistence.getPauseTimestamp(for: new) == nil)
+        #expect(persistence.getBookProgress(for: new)?.time == 2_700)
+    }
+
+    @Test func currentGenerationKeepsItsStateAndTakesNothingStale() throws {
+        let container = try ScratchContainer()
+        defer { container.remove() }
+        let folder = try container.makeFolder("Current")
+        let old = Self.oldDocuments + "Current/"
+        let new = folder.absoluteString
+
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        // An older build already ran in the new container and saved progress;
+        // the stranded generation also has a pause time and a speed.
+        persistence.saveBookProgress(for: old, trackId: old + "02.m4a", time: 42)
+        persistence.savePauseTimestamp(Date(timeIntervalSince1970: 1_700_000_000), for: old)
+        persistence.saveSpeed(for: old, speed: 1.5)
+        persistence.saveBookProgress(for: new, trackId: new + "01.m4a", time: 5)
+
+        let outcome = ContainerMoveResumeRebase.run(
+            rekeys: [], defaults: suite.defaults, anchors: container.anchors)
+
+        #expect(outcome.movedKeys == 0)
+        #expect(outcome.skippedKeys == 3)
+        #expect(persistence.getBookProgress(for: new)?.time == 5)
+        #expect(persistence.getPauseTimestamp(for: new) == nil)
+        #expect(suite.defaults.object(forKey: Persistence.speedKeyPrefix + new) == nil)
+        #expect(persistence.getBookProgress(for: old)?.time == 42)
     }
 
     @Test func pathRebaserMatchesBothContainerPathForms() {
@@ -477,6 +511,29 @@ import Testing
         #expect(persistence.getBookProgress(for: current)?.time == 7)
         #expect(persistence.getBookProgress(for: plain + "NEW/Documents/Solo/book.m4b") == nil)
         #expect(persistence.getBookProgress(for: old)?.time == 42)
+    }
+
+    @Test func sqlSpellingWinsWhenBothSpellingsHoldTheSameKey() throws {
+        let plain = "file:///var/mobile/Containers/Data/Application/"
+        let private_ = "file:///private/var/mobile/Containers/Data/Application/"
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        // In one old container the book was opened through a resolved
+        // bookmark (/private/var) and later from Library (/var).
+        let book = "OLD/Documents/Solo/book.m4b"
+        persistence.saveBookProgress(for: private_ + book, trackId: private_ + book, time: 42)
+        persistence.saveBookProgress(for: plain + book, trackId: plain + book, time: 2_700)
+
+        let newID = plain + "NEW/Documents/Solo/book.m4b"
+        let outcome = ContainerMoveResumeRebase.run(
+            rekeys: [ContainerPathRepair.Rekey(oldID: plain + book, newID: newID)],
+            defaults: suite.defaults, anchors: [])
+
+        #expect(outcome.movedKeys == 1)
+        #expect(outcome.skippedKeys == 1)
+        #expect(persistence.getBookProgress(for: newID)?.time == 2_700)
+        #expect(persistence.getBookProgress(for: private_ + book)?.time == 42)
     }
 
     @Test func bothSpellingsOfTheWinningGenerationMove() throws {
