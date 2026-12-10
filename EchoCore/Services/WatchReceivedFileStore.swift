@@ -86,9 +86,13 @@ nonisolated struct WatchReceivedFileStore: Sendable {
 
         let metadata = metadata ?? [:]
         let captureID = Self.captureID(from: metadata)
-        let pathExtension = Self.isSafeFileName(sourceURL.pathExtension)
-            ? sourceURL.pathExtension : "m4a"
-        let stagedFileName = "\(captureID)-\(UUID().uuidString).\(pathExtension)"
+        // The whole staged name must pass the check `pendingEntries` applies,
+        // or a capture staged here could never be read back.
+        let stem = "\(captureID)-\(UUID().uuidString)"
+        let candidate = "\(stem).\(sourceURL.pathExtension)"
+        let stagedFileName =
+            !sourceURL.pathExtension.isEmpty && Self.isSafeFileName(candidate)
+            ? candidate : "\(stem).m4a"
         let stagedURL = directory.appendingPathComponent(stagedFileName)
 
         do {

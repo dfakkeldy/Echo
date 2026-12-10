@@ -720,6 +720,24 @@ struct WatchReceivedFileDrainTests {
         #expect(FileManager.default.fileExists(atPath: envelope.path))
     }
 
+    @Test("a long file extension still stages a name the drain can read back")
+    func longExtensionStagesAReadableName() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        // Legal on its own, but over one APFS name once the staged prefix is
+        // added.
+        let delivered = try fixture.makeDelivery(
+            named: "a." + String(repeating: "\u{00E9}", count: 61))
+        try fixture.store.stage(fileAt: delivered, metadata: voiceMetadata())
+
+        let entries = fixture.store.pendingEntries()
+        #expect(entries.count == 1)
+        #expect(entries.first?.fileURL.pathExtension == "m4a")
+        let facade = FakeWatchCommandFacade()
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        #expect(fixture.store.pendingEntries().isEmpty)
+    }
+
     @Test("files with an unsupported command are dropped, as before")
     func unsupportedCommandIsDropped() throws {
         let fixture = try Fixture()
