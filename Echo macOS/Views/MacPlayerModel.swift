@@ -1237,6 +1237,10 @@ final class MacPlayerModel {
         // restore), `currentTime` still holds the pre-seek value, often 0. Keep
         // the last completed checkpoint instead of overwriting it with that.
         if !absRestorePending {
+            // The periodic observer updates `currentTime` every 0.5 s; save the
+            // exact position the pause just froze.
+            let paused = player.currentTime().seconds
+            if paused.isFinite, paused >= 0 { currentTime = paused }
             persistResumeState()
         }
         guard let key = persistPendingABSProgress(force: true) else { return nil }

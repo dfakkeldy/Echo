@@ -283,6 +283,32 @@ struct MacTerminationCoordinatorTests {
         #expect(firings == 1)
     }
 
+    /// The acceptance case end to end: a push that never finishes, the
+    /// production main-queue deadline (no injected scheduler), one reply.
+    @Test(.timeLimit(.minutes(1)))
+    func productionDeadlineRepliesOnceWhenThePushHangs() async {
+        let (fired, signal) = AsyncStream<Void>.makeStream()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        var replies = 0
+        let coordinator = MacTerminationCoordinator(
+            deadline: 0.05,
+            flush: { { for await _ in gate {} } },
+            reply: {
+                replies += 1
+                signal.yield(())
+            })
+
+        #expect(coordinator.shouldTerminate() == .terminateLater)
+        for await _ in fired { break }
+        #expect(replies == 1)
+
+        // The push finishing after the deadline does not reply again.
+        release.finish()
+        await coordinator.pushTask?.value
+        #expect(replies == 1)
+        signal.finish()
+    }
+
     // MARK: - Mac wiring (source text)
 
     @Test func appDelegateRoutesQuitThroughTheCoordinator() throws {

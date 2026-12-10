@@ -32,7 +32,10 @@ final class MacTerminationCoordinator {
 
     /// Work started after the synchronous flush, such as the ABS progress push.
     typealias Push = @MainActor @Sendable () async -> Void
-    /// Arms a one-shot callback `delay` seconds from now.
+    /// Arms a one-shot callback `delay` seconds from now. `fire` must run
+    /// asynchronously, after the scheduler returns, as the main-queue
+    /// scheduler does; `shouldTerminate()` relies on it to answer
+    /// `.terminateLater` before any reply.
     typealias DeadlineScheduler =
         @MainActor (_ delay: TimeInterval, _ fire: @escaping @MainActor @Sendable () -> Void) ->
         Void
