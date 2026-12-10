@@ -31,11 +31,47 @@ nonisolated enum ContainerMoveResumeRebase {
         var rewrittenManifests = 0
     }
 
+    /// The SQL repair's re-keys, recorded as each one commits and cleared when
+    /// a rebase run finishes. A re-key is the only record of which generation
+    /// of a book is the newest. Without this record, a launch deferred to the
+    /// background (or killed) between the SQL commit and the rebase would
+    /// retry with no re-keys, because the SQL rows are already current.
+    static let committedRekeysKey = "EchoAudiobooks.containerMove.committedRekeys"
+
+    /// Hook for `DatabaseService.openForLaunch(onRekeyCommitted:)`.
+    static func recordCommittedRekey(
+        _ rekey: ContainerPathRepair.Rekey, defaults: UserDefaults = .standard
+    ) {
+        var recorded = defaults.array(forKey: committedRekeysKey) as? [[String]] ?? []
+        recorded.append([rekey.oldID, rekey.newID])
+        defaults.set(recorded, forKey: committedRekeysKey)
+    }
+
     /// Launch hook for `DatabaseService.openForLaunch(afterContainerRepair:)`.
     /// Runs on the database opening queue, before any view restores a book.
-    static func runAtLaunch(_ rekeys: [ContainerPathRepair.Rekey]) {
-        let outcome = run(
-            rekeys: rekeys, defaults: .standard, anchors: ContainerPathRepair.defaultAnchors())
+    static func runAtLaunch(
+        _ rekeys: [ContainerPathRepair.Rekey],
+        defaults: UserDefaults = .standard,
+        anchors: [ContainerPathRepair.Anchor] = ContainerPathRepair.defaultAnchors()
+    ) {
+        // Re-keys recorded by a launch that never reached this step come
+        // first (they are older), then this launch's own. A recorded re-key
+        // whose new id is itself stale belongs to an earlier move: drop it.
+        let recorded = (defaults.array(forKey: committedRekeysKey) as? [[String]] ?? [])
+            .compactMap { pair in
+                pair.count == 2 ? ContainerPathRepair.Rekey(oldID: pair[0], newID: pair[1]) : nil
+            }
+            .filter { rekey in
+                guard let current = ContainerPathRepair.rebasedID(rekey.newID, anchors: anchors)
+                else { return true }
+                return PathRebaser.canonical(current) == PathRebaser.canonical(rekey.newID)
+            }
+        var attested: [ContainerPathRepair.Rekey] = []
+        for rekey in recorded + rekeys where !attested.contains(rekey) {
+            attested.append(rekey)
+        }
+        let outcome = run(rekeys: attested, defaults: defaults, anchors: anchors)
+        defaults.removeObject(forKey: committedRekeysKey)
         if outcome.movedKeys > 0 || outcome.rewrittenManifests > 0
             || outcome.rebasedLastLibraryBook
         {

@@ -32,6 +32,7 @@ final class DatabaseService {
 
         init(
             databaseURL: URL, token: DatabaseWorkToken? = nil,
+            onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)? = nil,
             afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
         ) throws {
             let open = Signposts.begin(Signposts.launch, "Launch.DatabaseOpen")
@@ -69,9 +70,15 @@ final class DatabaseService {
             try token?.check()
             var rekeys: [ContainerPathRepair.Rekey] = []
             if token != nil {
-                try ContainerPathRepair.runForLaunch(writer: writer) { rekeys.append($0) }
+                try ContainerPathRepair.runForLaunch(writer: writer) {
+                    rekeys.append($0)
+                    onRekeyCommitted?($0)
+                }
             } else {
-                ContainerPathRepair.runIfNeeded(writer: writer) { rekeys.append($0) }
+                ContainerPathRepair.runIfNeeded(writer: writer) {
+                    rekeys.append($0)
+                    onRekeyCommitted?($0)
+                }
             }
             // State kept outside SQL (resume keys, playlist manifests) follows
             // the re-keyed books before any view can restore from it. A launch
@@ -108,27 +115,34 @@ final class DatabaseService {
 
     /// Opens and repairs the database without blocking the UI or a cooperative
     /// executor thread. Callers must wait for this before exposing library views.
-    /// `afterContainerRepair` runs on the opening queue once the container-path
-    /// repair has finished, with the books it re-keyed (possibly none).
+    /// `onRekeyCommitted` runs on the opening queue right after each re-key
+    /// commits, so a caller can record it before a deferral or a crash can
+    /// skip the hook below. `afterContainerRepair` runs on the opening queue
+    /// once the container-path repair has finished, with the books it
+    /// re-keyed on this attempt (possibly none).
     static func openForLaunch(
         databaseURL: URL? = nil,
         protection: DatabaseWorkProtection? = nil,
+        onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)? = nil,
         afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
     ) async throws -> DatabaseService {
         if let protection {
             return try await protection.run(name: "database launch") {
                 try await openConnection(
                     databaseURL: databaseURL, protection: protection,
+                    onRekeyCommitted: onRekeyCommitted,
                     afterContainerRepair: afterContainerRepair)
             }
         }
         return try await openConnection(
             databaseURL: databaseURL, protection: nil,
+            onRekeyCommitted: onRekeyCommitted,
             afterContainerRepair: afterContainerRepair)
     }
 
     private static func openConnection(
         databaseURL: URL?, protection: DatabaseWorkProtection?,
+        onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)?,
         afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)?
     ) async throws -> DatabaseService {
         try Task.checkCancellation()
@@ -141,6 +155,7 @@ final class DatabaseService {
                     with: Result {
                         try Connection(
                             databaseURL: url, token: token,
+                            onRekeyCommitted: onRekeyCommitted,
                             afterContainerRepair: afterContainerRepair)
                     })
             }

@@ -134,6 +134,9 @@ struct EchoCoreApp: App {
                 // on the opening queue, before RootTabView restores a book.
                 let database = try await DatabaseService.openForLaunch(
                     databaseURL: fixture, protection: DatabaseService.workProtection,
+                    onRekeyCommitted: { rekey in
+                        ContainerMoveResumeRebase.recordCommittedRekey(rekey)
+                    },
                     afterContainerRepair: { rekeys in
                         ContainerMoveResumeRebase.runAtLaunch(rekeys)
                     })

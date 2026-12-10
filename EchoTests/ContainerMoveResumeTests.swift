@@ -419,6 +419,38 @@ import Testing
         #expect(persistence.getBookProgress(for: new)?.time == 2_700)
     }
 
+    @Test func committedRekeySurvivesADeferredLaunch() throws {
+        let container = try ScratchContainer()
+        defer { container.remove() }
+        let folder = try container.makeFolder("Deferred")
+        let new = folder.absoluteString
+        let base = "file:///private/var/mobile/Containers/Data/Application/"
+        let older = base + "AAAA-OLDER/Documents/Deferred/"
+        let live = base + "ZZZZ-LIVE/Documents/Deferred/"
+
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        persistence.saveBookProgress(for: older, trackId: older + "01.m4a", time: 300)
+        persistence.savePauseTimestamp(Date(timeIntervalSince1970: 1_700_000_000), for: older)
+        persistence.saveBookProgress(for: live, trackId: live + "02.m4a", time: 2_700)
+
+        // The SQL repair committed this re-key, then the launch was deferred
+        // to the background before the rebase ran. The retry finds the SQL
+        // rows already current, so it reports no re-keys of its own.
+        ContainerMoveResumeRebase.recordCommittedRekey(
+            ContainerPathRepair.Rekey(oldID: live, newID: new), defaults: suite.defaults)
+        ContainerMoveResumeRebase.runAtLaunch(
+            [], defaults: suite.defaults, anchors: container.anchors)
+
+        // Without the record, the older paused generation would outrank the
+        // live one (both unattested) and the book would resume at 300 s.
+        #expect(persistence.getBookProgress(for: new)?.time == 2_700)
+        #expect(persistence.getPauseTimestamp(for: new) == nil)
+        #expect(
+            suite.defaults.object(forKey: ContainerMoveResumeRebase.committedRekeysKey) == nil)
+    }
+
     @Test func currentGenerationKeepsItsStateAndTakesNothingStale() throws {
         let container = try ScratchContainer()
         defer { container.remove() }
