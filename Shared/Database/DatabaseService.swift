@@ -30,7 +30,11 @@ final class DatabaseService {
         let writer: DatabasePool
         let path: String
 
-        init(databaseURL: URL, token: DatabaseWorkToken? = nil) throws {
+        init(
+            databaseURL: URL, token: DatabaseWorkToken? = nil,
+            onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)? = nil,
+            afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
+        ) throws {
             let open = Signposts.begin(Signposts.launch, "Launch.DatabaseOpen")
             var openFinished = false
             defer { if !openFinished { open.end() } }
@@ -64,11 +68,23 @@ final class DatabaseService {
             open.end()
             openFinished = true
             try token?.check()
+            var rekeys: [ContainerPathRepair.Rekey] = []
             if token != nil {
-                try ContainerPathRepair.runForLaunch(writer: writer)
+                try ContainerPathRepair.runForLaunch(writer: writer) {
+                    rekeys.append($0)
+                    onRekeyCommitted?($0)
+                }
             } else {
-                ContainerPathRepair.runIfNeeded(writer: writer)
+                ContainerPathRepair.runIfNeeded(writer: writer) {
+                    rekeys.append($0)
+                    onRekeyCommitted?($0)
+                }
             }
+            // State kept outside SQL (resume keys, playlist manifests) follows
+            // the re-keyed books before any view can restore from it. A launch
+            // deferred to the background starts no more disk work.
+            try token?.check()
+            afterContainerRepair?(rekeys)
             try token?.check()
             Logger(category: "DatabaseService").info(
                 "Database opened at \(path, privacy: .private)")
@@ -99,20 +115,35 @@ final class DatabaseService {
 
     /// Opens and repairs the database without blocking the UI or a cooperative
     /// executor thread. Callers must wait for this before exposing library views.
+    /// `onRekeyCommitted` runs on the opening queue right after each re-key
+    /// commits, so a caller can record it before a deferral or a crash can
+    /// skip the hook below. `afterContainerRepair` runs on the opening queue
+    /// once the container-path repair has finished, with the books it
+    /// re-keyed on this attempt (possibly none).
     static func openForLaunch(
         databaseURL: URL? = nil,
-        protection: DatabaseWorkProtection? = nil
+        protection: DatabaseWorkProtection? = nil,
+        onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)? = nil,
+        afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)? = nil
     ) async throws -> DatabaseService {
         if let protection {
             return try await protection.run(name: "database launch") {
-                try await openConnection(databaseURL: databaseURL, protection: protection)
+                try await openConnection(
+                    databaseURL: databaseURL, protection: protection,
+                    onRekeyCommitted: onRekeyCommitted,
+                    afterContainerRepair: afterContainerRepair)
             }
         }
-        return try await openConnection(databaseURL: databaseURL, protection: nil)
+        return try await openConnection(
+            databaseURL: databaseURL, protection: nil,
+            onRekeyCommitted: onRekeyCommitted,
+            afterContainerRepair: afterContainerRepair)
     }
 
     private static func openConnection(
-        databaseURL: URL?, protection: DatabaseWorkProtection?
+        databaseURL: URL?, protection: DatabaseWorkProtection?,
+        onRekeyCommitted: (@Sendable (ContainerPathRepair.Rekey) -> Void)?,
+        afterContainerRepair: (@Sendable ([ContainerPathRepair.Rekey]) -> Void)?
     ) async throws -> DatabaseService {
         try Task.checkCancellation()
         let url = try databaseURL ?? Self.databaseURL()
@@ -120,7 +151,13 @@ final class DatabaseService {
         let connection = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Connection, Error>) in
             openingQueue.async {
-                continuation.resume(with: Result { try Connection(databaseURL: url, token: token) })
+                continuation.resume(
+                    with: Result {
+                        try Connection(
+                            databaseURL: url, token: token,
+                            onRekeyCommitted: onRekeyCommitted,
+                            afterContainerRepair: afterContainerRepair)
+                    })
             }
         }
         // Let an in-flight SQLite transaction finish safely, but do not install

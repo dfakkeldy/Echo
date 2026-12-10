@@ -678,7 +678,9 @@ final class PlayerLoadingCoordinator {
         }
     }
 
-    /// Restores the last-played track index, or defaults to 0.
+    /// Restores the last-played track index, or defaults to 0. The saved id
+    /// may name the track under an older app-container path; the matcher
+    /// resolves it by its path relative to the container or the book folder.
     private func restoreTrackPosition(
         bookURL: URL, state: PlaybackState, persistence: Persistence, autoplay: Bool,
         preferredTrackURL: URL? = nil
@@ -687,7 +689,8 @@ final class PlayerLoadingCoordinator {
         state.pauseTimestamp = persistence.getPauseTimestamp(for: folderKey)
         if let savedTrackId = persistence.getLastTrack(
             for: folderKey, folderURL: state.persistenceFolderURL),
-            let idx = state.tracks.firstIndex(where: { $0.id == savedTrackId })
+            let idx = TrackIdentityMatcher.index(
+                of: savedTrackId, in: state.tracks.map(\.id), folderURL: state.folderURL)
         {
             state.currentIndex = idx
         } else if let preferredTrackURL,

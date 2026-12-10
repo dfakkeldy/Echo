@@ -130,8 +130,16 @@ struct EchoCoreApp: App {
                 #else
                     let fixture: URL? = nil
                 #endif
+                // Resume keys and playlist manifests follow a container move
+                // on the opening queue, before RootTabView restores a book.
                 let database = try await DatabaseService.openForLaunch(
-                    databaseURL: fixture, protection: DatabaseService.workProtection)
+                    databaseURL: fixture, protection: DatabaseService.workProtection,
+                    onRekeyCommitted: { rekey in
+                        ContainerMoveResumeRebase.recordCommittedRekey(rekey)
+                    },
+                    afterContainerRepair: { rekeys in
+                        ContainerMoveResumeRebase.runAtLaunch(rekeys)
+                    })
                 installDatabase(database)
                 databaseError = nil
                 return

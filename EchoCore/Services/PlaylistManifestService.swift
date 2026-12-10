@@ -182,6 +182,41 @@ nonisolated struct PlaylistManifestService {
         }
     }
 
+    /// Rewrites the absolute track ids the manifest stores (`lastTrackId` and
+    /// bookmark `trackId`s) through `rebase` after an app-container move.
+    /// `rebase` returns nil for an id that needs no change. `lastPosition` and
+    /// `updatedAt` stay as they are: a path rewrite is not a newer local
+    /// position and must not win ABS reconciliation. Writes only when an id
+    /// changed; `.success(true)` means the manifest was rewritten.
+    @discardableResult
+    static func rebaseTrackIDs(
+        folderURL: URL,
+        rebase: (String) -> String?
+    ) -> Result<Bool, Error> {
+        performSerialized {
+            guard var manifest = readUnlocked(from: folderURL) else { return .success(false) }
+            var changed = false
+            if let lastTrackID = manifest.playbackState.lastTrackId,
+                let rebased = rebase(lastTrackID), rebased != lastTrackID
+            {
+                manifest.playbackState.lastTrackId = rebased
+                changed = true
+            }
+            if var bookmarks = manifest.bookmarks {
+                for index in bookmarks.indices {
+                    guard let trackID = bookmarks[index].trackId, let rebased = rebase(trackID),
+                        rebased != trackID
+                    else { continue }
+                    bookmarks[index].trackId = rebased
+                    changed = true
+                }
+                manifest.bookmarks = bookmarks
+            }
+            guard changed else { return .success(false) }
+            return writeUnlocked(manifest, to: folderURL).map { true }
+        }
+    }
+
     static func updateTrackOrder(folderURL: URL, tracks: [Track]) {
         performSerialized {
             guard var manifest = readUnlocked(from: folderURL) else { return }
