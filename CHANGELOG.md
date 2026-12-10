@@ -4,6 +4,26 @@ All notable changes to Echo: Audiobook Study Player.
 
 ## [Unreleased]
 
+- Watch voice memos sent as files are now staged on iPhone before the
+  WatchConnectivity callback returns, so a memo is no longer lost when the
+  system deletes the delivered file. Staged captures wait for the library
+  database, survive relaunch, and a redelivered capture merges into one
+  bookmark.
+
+- On Mac, a library database that fails to open now shows an error with Try
+  Again and Quit Echo instead of quietly running on a temporary in-memory
+  database. Quitting Echo while a book plays pauses it and saves the resume
+  position and any pending Audiobookshelf progress before it exits,
+  answering the system within one second even when a progress push hangs.
+  Quitting with a paused book leaves its saved progress alone, so newer
+  progress from another device is not rewound. The Mac reader keeps its
+  current paragraph while paused.
+
+- After iOS moves Echo's data container (an update or reinstall), books
+  resume on the same track and offset. Saved track ids match by their path
+  inside the container or the book folder, and per-book resume settings and
+  playlist manifests move to the new path at launch.
+
 - Audiobookshelf progress now pushes immediately on pause on iPhone and iPad,
   wraps iOS background pushes in a background task, and persists pending
   per-book updates in a durable queue on iPhone, iPad, and Mac. Offline or

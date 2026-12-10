@@ -173,6 +173,7 @@ Services/ChapterTitleMatcher.swift
 Services/ChapteredAudioTimingReader.swift
 Services/CloudKitSyncService.swift
 Services/CommercialAudioAlignmentSource.swift
+Services/ContainerMoveResumeRebase.swift
 Services/ContinuousAlignmentService.swift
 Services/Contribution/ContributionConsent.swift
 Services/Contribution/ContributionPayloadFilter.swift
@@ -223,7 +224,9 @@ Services/Library/ReadAlongMergeService.swift
 Services/LocationCaptureService.swift
 Services/M4BParser.swift
 Services/MacCoverTint.swift
+Services/MacLaunchDatabase.swift
 Services/MacPlaybackLogic.swift
+Services/MacTerminationCoordinator.swift
 Services/MetricKitDiagnosticsArchive.swift
 Services/MetricKitDiagnosticsController.swift
 Services/MockMediaProvider.swift
@@ -378,12 +381,14 @@ Services/ThumbnailRenderer.swift
 Services/TimelineIngestionFactory.swift
 Services/TimelineIngestionService.swift
 Services/TokenDTW.swift
+Services/TrackIdentityMatcher.swift
 Services/TranscriptMaterializer.swift
 Services/TranscriptService.swift
 Services/VoiceMemoRecorder.swift
 Services/WatchCommandRouter.swift
 Services/WatchConnectivityCoordinator.swift
 Services/WatchInboxRelay.swift
+Services/WatchReceivedFileStore.swift
 Services/WatchStateContextBuilder.swift
 Services/WatchSyncManager.swift
 Services/WhisperSession.swift
@@ -608,6 +613,7 @@ Views/MacBatchQueueView.swift
 Views/MacBookmarkReviewView.swift
 Views/MacCardInboxView.swift
 Views/MacDailyReviewView.swift
+Views/MacDatabaseOpenErrorView.swift
 Views/MacExportDetailsView.swift
 Views/MacLibraryView.swift
 Views/MacNarrationQAReviewView.swift
