@@ -22,7 +22,7 @@ final class PlayerModel {
     // MARK: - Services
 
     let playbackController = PlaybackController()
-    let watchSyncManager = WatchSyncManager()
+    let watchSyncManager: WatchSyncManager
     #if os(iOS)
         @ObservationIgnored var watchStateSequenceGenerator = WatchStateSequenceGenerator()
         @ObservationIgnored var lastWatchArtworkVersion: Int?
@@ -880,6 +880,19 @@ final class PlayerModel {
         }
     }
 
+    /// Applies voice-memo bookmarks the Watch sent with `transferFile`.
+    /// `WatchSyncManager` already staged each delivery durably; this runs after
+    /// each delivery, on session activation, when the database installs and on
+    /// foreground, so a capture interrupted by termination is recovered.
+    func drainWatchReceivedFiles() {
+        // Before the database installs, a merge would land in the legacy store,
+        // which a SQL-migrated book never reads again; in "Continue Offline"
+        // the database is in memory and would drop the capture on quit. Either
+        // way the files stay staged until a durable database drains them.
+        guard let databaseService, databaseService.dbPath != ":memory:" else { return }
+        watchCommandRouter.drainReceivedFiles(from: watchSyncManager.receivedFileStore)
+    }
+
     /// Optional database service for SQL persistence.
     /// Set externally to enable SQL-backed bookmark storage.
     var databaseService: DatabaseService? {
@@ -891,13 +904,17 @@ final class PlayerModel {
             if let db = newValue {
                 sessionRecorder = PlaybackSessionRecorder(writer: db.writer, database: db)
                 retryPendingABSProgressIfNeeded()
+                drainWatchReceivedFiles()
             } else {
                 sessionRecorder = nil
             }
         }
     }
 
-    init() {
+    /// - Parameter receivedFileStore: where Watch file deliveries are staged.
+    ///   Tests pass a temporary store; the app uses the App Group one.
+    init(receivedFileStore: WatchReceivedFileStore = .standard) {
+        watchSyncManager = WatchSyncManager(receivedFileStore: receivedFileStore)
         SettingsManager.registerDefaults()
 
         playlistManager = PlaylistManager(state: playbackController.state, persistence: persistence)
@@ -915,8 +932,8 @@ final class PlayerModel {
         watchSyncManager.onReceiveApplicationContext = { [weak self] context in
             self?.watchCommandRouter.route(message: context)
         }
-        watchSyncManager.onReceiveFile = { [weak self] file in
-            self?.watchCommandRouter.handleFile(file)
+        watchSyncManager.onReceivedFilesStaged = { [weak self] in
+            self?.drainWatchReceivedFiles()
         }
         watchSyncManager.stateProvider = { [weak self] in
             self?.watchStateContext() ?? [:]

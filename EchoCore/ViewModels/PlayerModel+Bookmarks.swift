@@ -251,8 +251,16 @@
             }
         }
 
-        func addWatchBookmark(from payload: [String: Any]) {
-            guard let storageKey = payload["bookmarkStorageKey"] as? String else { return }
+        /// Stages a Watch capture for the per-book bookmark store and returns
+        /// whether it was staged. The Watch's `bookmarkID` becomes the
+        /// bookmark id, so a redelivered or re-drained capture (C-9(1)) merges
+        /// into the same bookmark instead of creating a duplicate.
+        @discardableResult
+        func addWatchBookmark(
+            from payload: [String: Any],
+            appGroupDefaults defaults: UserDefaults = AppGroupDefaults.shared
+        ) -> Bool {
+            guard let storageKey = payload["bookmarkStorageKey"] as? String else { return false }
 
             let folderKey = (payload["folderKey"] as? String) ?? storageKey
             let trackId = payload["trackId"] as? String
@@ -272,7 +280,10 @@
             let scopedCount = targetBookmarks.filter { $0.trackId == nil || $0.trackId == trackId }
                 .count
 
+            let bookmarkID =
+                (payload["bookmarkID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
             let bookmark = Bookmark(
+                id: bookmarkID,
                 title: String(localized: "Bookmark \(scopedCount + 1)"),
                 folderKey: folderKey,
                 trackId: trackId,
@@ -282,18 +293,18 @@
             )
 
             // Stage captures durably until the authoritative SQL merge succeeds.
-            let defaults = AppGroupDefaults.shared
             let stagedKey = "bookmarks_" + storageKey
             var staged =
                 defaults.data(forKey: stagedKey).flatMap {
                     try? JSONDecoder().decode([Bookmark].self, from: $0)
                 } ?? []
-            staged.append(bookmark)
-            if let data = try? JSONEncoder().encode(staged) {
-                defaults.set(data, forKey: stagedKey)
-                drainPendingWidgetBookmarks(from: defaults)
+            if !staged.contains(where: { $0.id == bookmark.id }) {
+                staged.append(bookmark)
             }
-
+            guard let data = try? JSONEncoder().encode(staged) else { return false }
+            defaults.set(data, forKey: stagedKey)
+            drainPendingWidgetBookmarks(from: defaults)
+            return true
         }
 
         /// Drains widget/Siri-created bookmarks staged in the App Group into the real
@@ -335,6 +346,11 @@
                         }
                     }
                     tasks.append(task)
+                } else if persistence.bookmarksMigratedToSQL(for: storageKey) {
+                    // SQL owns this book's bookmarks and never reads the legacy
+                    // store again, so merging there would lose the capture. Keep
+                    // it staged until the database installs and drains it.
+                    continue
                 } else {
                     do {
                         try mergePendingBookmarks(incoming, into: storageKey)

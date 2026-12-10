@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
-import WatchConnectivity
 import os.log
 
 @MainActor
@@ -30,7 +29,11 @@ protocol WatchCommandRoutingFacade: AnyObject {
     func cancelSleepTimer()
     func toggleSleepTimer()
     func addBookmarkFromWatchCommand()
-    func addWatchBookmark(from payload: [String: Any])
+    /// Stages a Watch bookmark for the bookmark store. Returns `false` when
+    /// the payload could not be staged (no book key, or the staging write
+    /// failed), so a durable caller can keep its copy and retry.
+    @discardableResult
+    func addWatchBookmark(from payload: [String: Any]) -> Bool
     func markPassageFromWatchCommand()
     func gradeFlashcard(cardID: String, grade: Int)
     func watchStateContext() -> [String: Any]
@@ -40,10 +43,15 @@ protocol WatchCommandRoutingFacade: AnyObject {
 @MainActor
 final class WatchCommandRouter {
     private let facade: WatchCommandRoutingFacade
+    private let voiceMemoDirectory: () -> URL
     private var inboxPlayback: (id: String, book: String?, track: String?, expires: Date)?
 
-    init(facade: WatchCommandRoutingFacade) {
+    init(
+        facade: WatchCommandRoutingFacade,
+        voiceMemoDirectory: @escaping () -> URL = Bookmark.legacyVoiceMemoDirectory
+    ) {
         self.facade = facade
+        self.voiceMemoDirectory = voiceMemoDirectory
     }
 
     func route(message: [String: Any], replyHandler: (([String: Any]) -> Void)? = nil) {
@@ -209,34 +217,97 @@ final class WatchCommandRouter {
         route(message: message)
     }
 
-    func handleFile(_ file: WCSessionFile) {
-        guard let command = file.metadata?[WatchMessageKey.command] as? String,
-            command == "addWatchVoiceBookmark"
-        else {
-            return
+    /// Applies every Watch file that `WatchSyncManager` staged in `store`.
+    ///
+    /// The delegate already moved each file out of WatchConnectivity's reach
+    /// before returning (C-9(1)); this runs later on the main actor, on launch,
+    /// on foreground and after each delivery. An entry is removed only after
+    /// the bookmark store accepted it. A failed copy or a refused bookmark
+    /// keeps the entry for the next drain. Re-applying an entry is safe: it
+    /// carries the Watch's `bookmarkID`, and the bookmark merge dedupes by id.
+    /// Returns the number of entries applied and removed.
+    @discardableResult
+    func drainReceivedFiles(from store: WatchReceivedFileStore) -> Int {
+        var applied = 0
+        for entry in store.pendingEntries() where apply(entry) {
+            do {
+                try store.complete(entry)
+                applied += 1
+            } catch {
+                os_log(
+                    .error, "Watch file entry applied but not cleared: %{private}@",
+                    error.localizedDescription)
+            }
+        }
+        return applied
+    }
+
+    /// Returns `true` when the entry is done with: applied, or a command that
+    /// does not travel as a file (dropped, as before C-9(1)).
+    private func apply(_ entry: WatchReceivedFileStore.Entry) -> Bool {
+        guard entry.command == "addWatchVoiceBookmark" else {
+            os_log(.error, "Dropped a Watch file with an unsupported command")
+            return true
         }
 
-        let fileName =
-            (file.metadata?["voiceMemoFileName"] as? String) ?? file.fileURL.lastPathComponent
-        let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
-        let destinationURL = Bookmark.legacyVoiceMemoDirectory().appendingPathComponent(
-            safeFileName)
+        // Only a plain file name may name the destination: `""`, `.` or `..`
+        // would resolve to the memo directory or its parent, which the
+        // overwrite below would then delete.
+        let fallbackName = "watch-memo-\(entry.captureID).m4a"
+        var safeFileName =
+            Self.safeMemoFileName(
+                entry.metadata["voiceMemoFileName"] as? String, entry.originalFileName)
+            ?? fallbackName
+        // A memo replaces an earlier copy of itself, never a folder.
+        if Self.isDirectory(voiceMemoDirectory().appendingPathComponent(safeFileName)) {
+            safeFileName = fallbackName
+        }
+        let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
 
         do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
+            guard !Self.isDirectory(destinationURL) else { return false }
+            // `attributesOfItem` does not follow a final symbolic link, so a
+            // dangling link is replaced too instead of failing every retry.
+            if (try? FileManager.default.attributesOfItem(atPath: destinationURL.path)) != nil {
                 try FileManager.default.removeItem(at: destinationURL)
             }
-            try FileManager.default.copyItem(at: file.fileURL, to: destinationURL)
+            // Copy, not move: the staged file must survive until the bookmark
+            // is accepted, so a failure below can still retry.
+            try FileManager.default.copyItem(at: entry.fileURL, to: destinationURL)
         } catch {
             os_log(
-                .error, "Watch voice bookmark copy failed: %{private}@", error.localizedDescription)
-            return
+                .error, "Watch voice bookmark copy failed; kept for retry: %{private}@",
+                error.localizedDescription)
+            return false
         }
 
-        var metadata = file.metadata ?? [:]
+        var metadata = entry.metadata
         metadata["voiceMemoFileName"] = safeFileName
+        // The capture id is the Watch's bookmarkID when it sent a valid one,
+        // and a stable staged id otherwise, so a retry never mints a new id.
+        metadata["bookmarkID"] = entry.captureID
+        return facade.addWatchBookmark(from: metadata)
+    }
 
-        self.facade.addWatchBookmark(from: metadata)
+    /// The first candidate that reduces to a plain file name, or nil.
+    ///
+    /// Splits on the `/` scalar. `URL(fileURLWithPath:)` would resolve a
+    /// relative name such as `..` against the working directory, and a
+    /// `Character` split misses a `/` that a combining mark follows.
+    private static func safeMemoFileName(_ candidates: String?...) -> String? {
+        candidates.lazy
+            .compactMap { candidate -> String? in
+                guard let last = candidate?.unicodeScalars.split(separator: "/").last
+                else { return nil }
+                return String(String.UnicodeScalarView(last))
+            }
+            .first(where: WatchReceivedFileStore.isSafeFileName)
+    }
+
+    /// True for a folder, without following a final symbolic link.
+    private static func isDirectory(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeDirectory
     }
 
     private func addWatchVoiceBookmark(from payload: [String: Any]) {
@@ -244,11 +315,10 @@ final class WatchCommandRouter {
             return
         }
 
-        let fileName =
-            (payload["voiceMemoFileName"] as? String) ?? "watch-memo-\(UUID().uuidString).m4a"
-        let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
-        let destinationURL = Bookmark.legacyVoiceMemoDirectory().appendingPathComponent(
-            safeFileName)
+        let safeFileName =
+            Self.safeMemoFileName(payload["voiceMemoFileName"] as? String)
+            ?? "watch-memo-\(UUID().uuidString).m4a"
+        let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
         var metadata = payload
         metadata["voiceMemoFileName"] = safeFileName
         metadata.removeValue(forKey: "voiceMemoData")
@@ -273,9 +343,8 @@ final class WatchCommandRouter {
         -> Bool
     {
         do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
-            }
+            // `.atomic` replaces an existing file only once the new bytes are
+            // written, so a failed write never removes the previous memo.
             try data.write(to: destinationURL, options: .atomic)
             return true
         } catch {
