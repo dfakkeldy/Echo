@@ -650,6 +650,76 @@ struct WatchReceivedFileDrainTests {
         #expect(FileManager.default.fileExists(atPath: fixture.memoDirectory.path))
     }
 
+    @Test("a slash hidden behind a combining mark still cannot leave the memo directory")
+    func combiningMarkAfterSlashStaysInTheMemoDirectory() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let hostile = "../\u{0301}escaped.m4a"
+        #expect(!WatchReceivedFileStore.isSafeFileName(hostile))
+        #expect(!WatchReceivedFileStore.isSafeFileName("\u{0600}/.."))
+        #expect(!WatchReceivedFileStore.isSafeFileName(String(repeating: "a", count: 256)))
+        #expect(WatchReceivedFileStore.isSafeFileName(String(repeating: "a", count: 255)))
+        let bookmarkID = UUID().uuidString
+        try fixture.store.stage(
+            fileAt: try fixture.makeDelivery(),
+            metadata: voiceMetadata(bookmarkID: bookmarkID, fileName: hostile))
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        let name = try #require(
+            facade.addedWatchBookmarkPayloads.first?["voiceMemoFileName"] as? String)
+        #expect(WatchReceivedFileStore.isSafeFileName(name))
+        #expect(
+            FileManager.default.fileExists(
+                atPath: fixture.memoDirectory.appendingPathComponent(name).path))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: fixture.root.appendingPathComponent("\u{0301}escaped.m4a").path))
+    }
+
+    @Test("a memo named like a folder never replaces the folder")
+    func memoNamedLikeAFolderKeepsTheFolder() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let folder = fixture.memoDirectory.appendingPathComponent("Notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = folder.appendingPathComponent("kept.txt")
+        try Data("keep".utf8).write(to: kept)
+        let bookmarkID = UUID().uuidString
+        try fixture.store.stage(
+            fileAt: try fixture.makeDelivery(),
+            metadata: voiceMetadata(bookmarkID: bookmarkID, fileName: "Notes/"))
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 1)
+        #expect(try Data(contentsOf: kept) == Data("keep".utf8))
+        let payload = try #require(facade.addedWatchBookmarkPayloads.first)
+        #expect(payload["voiceMemoFileName"] as? String == "watch-memo-\(bookmarkID).m4a")
+    }
+
+    @Test("an envelope whose capture id hides a NUL byte is kept, not followed")
+    func captureIDWithNULIsKept() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let directory = fixture.store.directory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("voice".utf8).write(to: directory.appendingPathComponent("staged.m4a"))
+        let envelope = directory.appendingPathComponent("\(UUID().uuidString).envelope.plist")
+        let crafted: [String: Any] = [
+            "version": 1, "captureID": UUID().uuidString + "\0/../../evil",
+            "stagedFileName": "staged.m4a", "originalFileName": "..",
+            "metadata": voiceMetadata(fileName: ".."),
+        ]
+        try PropertyListSerialization.data(fromPropertyList: crafted, format: .binary, options: 0)
+            .write(to: envelope)
+        let facade = FakeWatchCommandFacade()
+
+        #expect(fixture.store.pendingEntries().isEmpty)
+        #expect(fixture.router(for: facade).drainReceivedFiles(from: fixture.store) == 0)
+        #expect(facade.calls.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: envelope.path))
+    }
+
     @Test("files with an unsupported command are dropped, as before")
     func unsupportedCommandIsDropped() throws {
         let fixture = try Fixture()

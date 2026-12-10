@@ -253,14 +253,22 @@ final class WatchCommandRouter {
         // Only a plain file name may name the destination: `""`, `.` or `..`
         // would resolve to the memo directory or its parent, which the
         // overwrite below would then delete.
-        let safeFileName =
+        let fallbackName = "watch-memo-\(entry.captureID).m4a"
+        var safeFileName =
             Self.safeMemoFileName(
                 entry.metadata["voiceMemoFileName"] as? String, entry.originalFileName)
-            ?? "watch-memo-\(entry.captureID).m4a"
+            ?? fallbackName
+        // A memo replaces an earlier copy of itself, never a folder.
+        if Self.isDirectory(voiceMemoDirectory().appendingPathComponent(safeFileName)) {
+            safeFileName = fallbackName
+        }
         let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
 
         do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
+            guard !Self.isDirectory(destinationURL) else { return false }
+            // `attributesOfItem` does not follow a final symbolic link, so a
+            // dangling link is replaced too instead of failing every retry.
+            if (try? FileManager.default.attributesOfItem(atPath: destinationURL.path)) != nil {
                 try FileManager.default.removeItem(at: destinationURL)
             }
             // Copy, not move: the staged file must survive until the bookmark
@@ -283,16 +291,23 @@ final class WatchCommandRouter {
 
     /// The first candidate that reduces to a plain file name, or nil.
     ///
-    /// Splits on `/` as a string. `URL(fileURLWithPath:)` would resolve a
-    /// relative name such as `..` against the working directory and hand back
-    /// a real directory's name.
+    /// Splits on the `/` scalar. `URL(fileURLWithPath:)` would resolve a
+    /// relative name such as `..` against the working directory, and a
+    /// `Character` split misses a `/` that a combining mark follows.
     private static func safeMemoFileName(_ candidates: String?...) -> String? {
         candidates.lazy
             .compactMap { candidate -> String? in
-                guard let last = candidate?.split(separator: "/").last else { return nil }
-                return String(last)
+                guard let last = candidate?.unicodeScalars.split(separator: "/").last
+                else { return nil }
+                return String(String.UnicodeScalarView(last))
             }
             .first(where: WatchReceivedFileStore.isSafeFileName)
+    }
+
+    /// True for a folder, without following a final symbolic link.
+    private static func isDirectory(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeDirectory
     }
 
     private func addWatchVoiceBookmark(from payload: [String: Any]) {

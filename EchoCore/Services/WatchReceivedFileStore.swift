@@ -136,8 +136,11 @@ nonisolated struct WatchReceivedFileStore: Sendable {
                 // `Int`, the app targets as an option set.
                 let plist = try? PropertyListSerialization.propertyList(
                     from: data, options: .init(), format: nil) as? [String: Any],
-                let captureID = plist["captureID"] as? String,
-                UUID(uuidString: captureID) != nil,
+                let rawCaptureID = plist["captureID"] as? String,
+                // Exactly the canonical form `stage` writes: `UUID(uuidString:)`
+                // alone stops at a NUL byte and would accept a longer string.
+                let captureID = UUID(uuidString: rawCaptureID)?.uuidString,
+                captureID == rawCaptureID,
                 let stagedFileName = plist["stagedFileName"] as? String,
                 Self.isSafeFileName(stagedFileName)
             else {
@@ -191,11 +194,17 @@ nonisolated struct WatchReceivedFileStore: Sendable {
         return UUID().uuidString
     }
 
-    /// A single, ordinary path component: not empty, not `.` or `..`, and no
-    /// separator. Anything else could resolve to the store or its parent.
+    /// A single, ordinary path component: not empty, not `.` or `..`, no
+    /// separator or NUL byte, and short enough for one APFS name (255 bytes).
+    /// Anything else could resolve to the store or its parent, or never be
+    /// written at all. The checks read bytes, not `Character`s: a `/` followed
+    /// by a combining mark is one `Character`, but the file system still sees
+    /// the separator byte.
     static func isSafeFileName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && !name.contains("/")
-            && !name.contains("\0")
+        let bytes = name.utf8
+        return !bytes.isEmpty && name != "." && name != ".."
+            && !bytes.contains(UInt8(ascii: "/")) && !bytes.contains(0)
+            && name.decomposedStringWithCanonicalMapping.utf8.count <= 255
     }
 
     /// `transferFile` metadata is a property list by contract. If a value ever
