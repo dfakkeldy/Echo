@@ -381,28 +381,67 @@ import Testing
         #expect(persistence.getBookProgress(for: new)?.time == 2_700)
     }
 
+    @Test func attestedGenerationWinsOverAnOlderPausedOne() throws {
+        let container = try ScratchContainer()
+        defer { container.remove() }
+        let folder = try container.makeFolder("Live")
+        let new = folder.absoluteString
+        let base = "file:///private/var/mobile/Containers/Data/Application/"
+        // Paused long ago, then stranded by a move made before this step.
+        let older = base + "AAAA-OLDER/Documents/Live/"
+        // The generation the SQL repair moves now. It was playing at the
+        // move, and Play clears the pause timestamp, so it has none.
+        let live = base + "ZZZZ-LIVE/Documents/Live/"
+
+        let suite = Self.makeSuite()
+        defer { UserDefaults().removePersistentDomain(forName: suite.name) }
+        let persistence = Self.persistence(suite.defaults)
+        persistence.saveBookProgress(for: older, trackId: older + "01.m4a", time: 300)
+        persistence.savePauseTimestamp(Date(timeIntervalSince1970: 1_700_000_000), for: older)
+        persistence.saveBookProgress(for: live, trackId: live + "02.m4a", time: 2_700)
+
+        ContainerMoveResumeRebase.run(
+            rekeys: [ContainerPathRepair.Rekey(oldID: live, newID: new)],
+            defaults: suite.defaults, anchors: container.anchors)
+
+        let progress = try #require(persistence.getBookProgress(for: new))
+        #expect(progress.time == 2_700)
+        #expect(progress.trackId == new + "02.m4a")
+        #expect(persistence.getBookProgress(for: older)?.time == 300)
+    }
+
     @Test func pathRebaserMatchesBothContainerPathForms() {
-        let base = "mobile/Containers/Data/Application/"
+        let plain = "file:///var/mobile/Containers/Data/Application/"
+        let private_ = "file:///private/var/mobile/Containers/Data/Application/"
         var pairs = PathRebaser()
         pairs.add(
-            old: "file:///var/" + base + "OLD/Documents/Book/",
-            new: "file:///var/" + base + "NEW/Documents/Book/", attestedOrder: 0)
+            old: plain + "OLD/Documents/Book/", new: plain + "NEW/Documents/Book/",
+            attestedOrder: 0)
 
-        // The same container reported through /private/var still matches,
-        // and the result takes the pair's form.
+        // Either spelling of the old container matches, and the result keeps
+        // the spelling it was given: a resolved bookmark looks the key up with
+        // /private/var, the container APIs with /var.
         #expect(
-            pairs.rebased("file:///private/var/" + base + "OLD/Documents/Book/Disc%201/01.mp3")
-                == "file:///var/" + base + "NEW/Documents/Book/Disc%201/01.mp3")
-        #expect(pairs.attestedOrder(of: "file:///private/var/" + base + "OLD/Documents/Book/") == 0)
-        #expect(pairs.rebased("file:///var/" + base + "OTHER/Documents/Book/01.mp3") == nil)
+            pairs.rebased(private_ + "OLD/Documents/Book/Disc%201/01.mp3")
+                == private_ + "NEW/Documents/Book/Disc%201/01.mp3")
+        #expect(
+            pairs.rebased(plain + "OLD/Documents/Book/Disc%201/01.mp3")
+                == plain + "NEW/Documents/Book/Disc%201/01.mp3")
+        #expect(pairs.attestedOrder(of: private_ + "OLD/Documents/Book/") == 0)
+        #expect(pairs.rebased(plain + "OTHER/Documents/Book/01.mp3") == nil)
         // A sibling whose name only starts with the book's name is not inside it.
-        #expect(pairs.rebased("file:///var/" + base + "OLD/Documents/Book%202/01.mp3") == nil)
+        #expect(pairs.rebased(plain + "OLD/Documents/Book%202/01.mp3") == nil)
+
+        // The same old folder named in both spellings is one pair, and the
+        // later SQL position wins whichever spelling is matched.
+        pairs.add(
+            old: private_ + "OLD/Documents/Book/", new: plain + "NEW/Documents/Book/",
+            attestedOrder: 3)
+        #expect(pairs.attestedOrder(of: plain + "OLD/Documents/Book/") == 3)
 
         // Two generations onto one folder visit that folder once.
-        pairs.add(
-            old: "file:///private/var/" + base + "OLDER/Documents/Book/",
-            new: "file:///var/" + base + "NEW/Documents/Book/")
-        #expect(pairs.newIDs == ["file:///var/" + base + "NEW/Documents/Book/"])
-        #expect(pairs.attestedOrder(of: "file:///var/" + base + "OLDER/Documents/Book/") == nil)
+        pairs.add(old: private_ + "OLDER/Documents/Book/", new: plain + "NEW/Documents/Book/")
+        #expect(pairs.newIDs == [plain + "NEW/Documents/Book/"])
+        #expect(pairs.attestedOrder(of: plain + "OLDER/Documents/Book/") == nil)
     }
 }

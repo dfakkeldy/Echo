@@ -115,11 +115,14 @@ nonisolated enum ContainerMoveResumeRebase {
 
         // Several stale generations of one book can map to the same current
         // key (a book that lived through two moves before this step existed).
-        // The newest generation wins: the one paused most recently, then the
-        // one the SQL repair kept (it reports books oldest first). Ranks are
-        // taken before anything moves, because the pause timestamp is itself
-        // one of the moved keys. Losing keys are kept, like any value the
-        // current key already holds.
+        // The newest generation wins. The SQL repair names it: its row moved
+        // with the book on every earlier launch, so its old id is the
+        // generation the app used last. Among generations it does not name,
+        // the one paused most recently wins (Play clears the pause timestamp,
+        // so it cannot outrank the SQL repair). Ranks are taken before
+        // anything moves, because the pause timestamp is itself one of the
+        // moved keys. Losing keys are kept, like any value the current key
+        // already holds.
         var ranks: [String: Rank] = [:]
         for stale in staleKeys {
             let paused = defaults.object(forKey: Persistence.pauseTimestampKeyPrefix + stale.id)
@@ -165,8 +168,9 @@ nonisolated enum ContainerMoveResumeRebase {
         let id: String
     }
 
-    /// Orders stale generations of one key: newest pause first, then the
-    /// SQL repair's order, then the key itself so the choice is stable.
+    /// Orders stale generations of one key: the SQL repair's order first
+    /// (unnamed generations rank below every named one), then the newest
+    /// pause, then the key itself so the choice is stable.
     private struct Rank: Comparable {
         var pausedAt: Double
         var attestedOrder: Int
@@ -175,26 +179,35 @@ nonisolated enum ContainerMoveResumeRebase {
         static let lowest = Rank(pausedAt: -.infinity, attestedOrder: -1, key: "")
 
         static func < (lhs: Rank, rhs: Rank) -> Bool {
-            (lhs.pausedAt, lhs.attestedOrder, lhs.key) < (rhs.pausedAt, rhs.attestedOrder, rhs.key)
+            (lhs.attestedOrder, lhs.pausedAt, lhs.key) < (rhs.attestedOrder, rhs.pausedAt, rhs.key)
         }
     }
 }
 
 /// Old-to-new id prefix pairs. An id is rebased when it equals an old id or
-/// lies inside an old folder; the longest matching old id wins. iOS reports a
-/// container as `/private/var/…` or `/var/…` depending on the API that made
-/// the URL, so matching ignores that difference; the result always takes the
-/// pair's new form, the same form the SQL repair writes.
+/// lies inside an old folder; the longest matching old id wins.
+///
+/// iOS spells one container `/private/var/…` or `/var/…` depending on the API
+/// that made the URL (a resolved bookmark gives `/private/var`, the container
+/// directory APIs give `/var`). Pairs are keyed and matched in the `/var`
+/// spelling, and a result keeps the spelling of the id it rebases: the code
+/// path that wrote an id computes the same spelling for the new container,
+/// so that is the spelling it will look the key up with.
 nonisolated struct PathRebaser: Sendable {
+    /// Canonical old id to canonical new id.
     private var pairs: [String: String] = [:]
     private var attested: [String: Int] = [:]
 
-    var newIDs: [String] { Array(Set(pairs.values)).sorted() }
+    var newIDs: [String] { Set(pairs.values).sorted() }
 
     mutating func add(old: String, new: String, attestedOrder: Int? = nil) {
-        guard old != new, pairs[old] == nil else { return }
-        pairs[old] = new
-        if let attestedOrder { attested[old] = attestedOrder }
+        let canonicalOld = Self.canonical(old)
+        let canonicalNew = Self.canonical(new)
+        guard canonicalOld != canonicalNew else { return }
+        if pairs[canonicalOld] == nil { pairs[canonicalOld] = canonicalNew }
+        if let attestedOrder {
+            attested[canonicalOld] = max(attested[canonicalOld] ?? -1, attestedOrder)
+        }
     }
 
     func rebased(_ id: String) -> String? { match(id)?.rebased }
@@ -218,18 +231,20 @@ nonisolated struct PathRebaser: Sendable {
 
     private func match(_ id: String) -> (old: String, rebased: String)? {
         let canonicalID = Self.canonical(id)
-        var best: (old: String, canonicalOld: String, new: String)?
+        var best: (old: String, new: String)?
         for (old, new) in pairs {
-            let canonicalOld = Self.canonical(old)
-            let matches =
-                canonicalID == canonicalOld || canonicalID.hasPrefix(Self.folder(canonicalOld))
-            guard matches, canonicalOld.count > (best?.canonicalOld.count ?? -1) else { continue }
-            best = (old, canonicalOld, new)
+            let matches = canonicalID == old || canonicalID.hasPrefix(Self.folder(old))
+            guard matches, old.count > (best?.old.count ?? -1) else { continue }
+            best = (old, new)
         }
         guard let best else { return nil }
-        if canonicalID == best.canonicalOld { return (best.old, best.new) }
-        let suffix = canonicalID.dropFirst(Self.folder(best.canonicalOld).count)
-        return (best.old, Self.folder(best.new) + suffix)
+        var result =
+            canonicalID == best.old
+            ? best.new : Self.folder(best.new) + canonicalID.dropFirst(Self.folder(best.old).count)
+        if id.hasPrefix(Self.privateVar), result.hasPrefix(Self.plainVar) {
+            result = Self.privateVar + result.dropFirst(Self.plainVar.count)
+        }
+        return (best.old, result)
     }
 
     /// Rewrites every string, array element and dictionary key or value that
