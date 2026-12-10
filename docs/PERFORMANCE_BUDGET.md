@@ -24,9 +24,9 @@ The targets below are proposals. Record an A14 iPhone 12 Pro baseline and an M-s
 | Narration.firstAudio | render start → first buffer | F-Book chapter 1 | measure only | signpost | — |
 | Reader scroll hitches | — | F-Book | ≤5 ms/s hitch time | XCTOSSignpostMetric | nightly warn |
 
-The subsystem is `com.echo.audiobooks`. The trace also includes `Reader.reload`, `Reader.tapSeek`, `Shelf.regroup`, `Narration.prepare`, and `Narration.renderSegment`. Pair the Points of Interest or os_signpost instrument with Hangs. Use Animation Hitches or the XCTest scroll metric for hitch data. Use Time Profiler to measure main-thread work.
+The subsystem is `com.echo.audiobooks`. The trace also includes `Reader.reload`, `Reader.tapSeek`, `Shelf.regroup`, `Narration.prepare`, `Narration.renderSegment`, and `ResumeCheckpoint.Enqueue`. Pair the Points of Interest or os_signpost instrument with Hangs. Use Animation Hitches or the XCTest scroll metric for hitch data. Use Time Profiler to measure main-thread work.
 
-Existing paths define the initial probes. The restore interval measures restore dispatch. Reader tab-switch timing begins when the selected tab changes, and PDF timing ends at the first visible PDFKit page layout. The checkpoint interval measures the existing iOS pause-triggered save call. Revisit these boundaries when the later slices add explicit restore, rendering, and durable-write completion hooks.
+Existing paths define the initial probes. The restore interval measures restore dispatch. Reader tab-switch timing begins when the selected tab changes, and PDF timing ends at the first visible PDFKit page layout. The checkpoint interval now wraps trigger-to-durable-commit on the serialized `ResumeCheckpointWriter` across periodic (15 s wall or media time), seek (> 5 s), chapter/track-change, pause/interruption/route-disconnect, background, and book-switch triggers, while `ResumeCheckpoint.Enqueue` measures the main-thread enqueue work. Revisit the remaining boundaries when later slices add explicit restore and rendering completion hooks.
 
 ## Fixtures
 
