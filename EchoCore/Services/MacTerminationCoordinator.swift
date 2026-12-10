@@ -131,33 +131,3 @@ final class MacTerminationCoordinator {
         }
     }
 }
-
-/// What the quit flush writes (C-10.11).
-///
-/// A book playing at quit is saved and pushed: its position is new, and so is
-/// the time stamped on it. A paused book was saved when it paused or seeked.
-/// Saving it again would stamp an old position as new, and Audiobookshelf
-/// progress made since on another device would then lose to it, at the quit
-/// push or at the next launch's reconcile. A paused book is pushed only when
-/// its trusted position moved since the last durable write, which happens
-/// when the push throttle held back a paused seek.
-nonisolated enum MacQuitFlushPolicy {
-    nonisolated struct Plan: Equatable, Sendable {
-        var saveCheckpoint: Bool
-        var pushProgress: Bool
-    }
-
-    /// Positions closer than this count as unchanged.
-    static let movedThreshold: Double = 0.5
-
-    static func plan(
-        wasPlaying: Bool, trustedPosition: Double?, lastPersistedPosition: Double?
-    ) -> Plan {
-        if wasPlaying { return Plan(saveCheckpoint: true, pushProgress: true) }
-        guard let trustedPosition, let lastPersistedPosition else {
-            return Plan(saveCheckpoint: false, pushProgress: false)
-        }
-        let moved = abs(trustedPosition - lastPersistedPosition) > movedThreshold
-        return Plan(saveCheckpoint: false, pushProgress: moved)
-    }
-}
