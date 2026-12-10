@@ -71,6 +71,11 @@ struct MacReaderFeedView: View {
         [(key: Int, title: String, hasAudio: Bool, blocks: [EPubBlockRecord])] = []
     @State private var chapterByBlockID: [String: Int] = [:]
     @State private var timelineIndex = ReaderActiveBlockResolver.TimelineIndex(rows: [])
+    /// Bumped whenever `timelineIndex` and `wordIndex` are replaced. The block
+    /// poll re-resolves on it, so a paused playhead is matched against the
+    /// timeline that actually landed. `loadRevision` moves when a load starts,
+    /// before its snapshot arrives.
+    @State private var timelineRevision = 0
     @State private var loadRevision = 0
     @State private var loadedBookID: String?
 
@@ -296,6 +301,7 @@ struct MacReaderFeedView: View {
             timelineIndex = snapshot.playback.timelineIndex
             wordCache = snapshot.playback.words
             wordIndex = snapshot.playback.wordIndex
+            timelineRevision &+= 1
             alignmentSummary = snapshot.summary
             chapterGroups = snapshot.groups
             chapterByBlockID = snapshot.chapterByBlockID
@@ -317,6 +323,7 @@ struct MacReaderFeedView: View {
         timelineIndex = .init(rows: [])
         wordCache = []
         wordIndex = .init(rows: [])
+        timelineRevision &+= 1
         currentBlockID = nil
         activeWord = nil
         openChapterKey = nil
@@ -485,17 +492,29 @@ struct MacReaderFeedView: View {
         var previousTime: TimeInterval?
         var previousScope: Set<Int>?
         var previousRevision = -1
+        var previousIsPlaying = false
         while !Task.isCancelled {
             let time = player.currentTime
             let scope = currentTrackChapterIndices
-            if player.isPlaying, time > 0 {
-                if time == previousTime, scope == previousScope, previousRevision == loadRevision {
-                    try? await Task.sleep(for: .milliseconds(80))
+            let isPlaying = player.isPlaying
+            // Resolve the block at the playhead whether or not audio is running
+            // (C-10.11), so pausing keeps the paused block highlighted and a
+            // seek or launch restore while paused moves the highlight. Only the
+            // chapter auto-expand waits for playback, as in the iOS reader.
+            if time > 0 {
+                // Pressing Play on a paused block re-runs the pass at once, so
+                // the chapter auto-expand below does not wait for the playhead
+                // to move.
+                if time == previousTime, scope == previousScope,
+                    previousRevision == timelineRevision, isPlaying == previousIsPlaying
+                {
+                    try? await Task.sleep(for: isPlaying ? .milliseconds(80) : .milliseconds(500))
                     continue
                 }
                 previousTime = time
                 previousScope = scope
-                previousRevision = loadRevision
+                previousRevision = timelineRevision
+                previousIsPlaying = isPlaying
                 currentBlockID = ReaderActiveBlockResolver.activeBlockID(
                     in: timelineIndex,
                     time: time,
@@ -511,7 +530,7 @@ struct MacReaderFeedView: View {
                     activeWord = nil
                 }
                 // Phase 5: auto-expand the chapter that is currently playing.
-                if let playingID = currentBlockID,
+                if isPlaying, let playingID = currentBlockID,
                     let playingChapter = chapterByBlockID[playingID]
                 {
                     openChapterKey = FeedAccordion.autoExpand(

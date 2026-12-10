@@ -197,25 +197,42 @@ extension MacPlayerModel {
     /// only — are pushed directly; this is the same single-track limitation Mac's local
     /// resume already has.
     func maybePushABSProgress(force: Bool = false) {
+        guard let key = persistPendingABSProgress(force: force) else { return }
+        let coordinator = ensureABSProgressPushCoordinator()
+        Task {
+            _ = await coordinator.flush(key: key)
+        }
+    }
+
+    /// The synchronous half of `maybePushABSProgress`. For an Audiobookshelf
+    /// book with a trusted position, and when the throttle allows it (or
+    /// `force`), durably writes the pending progress record and returns its key.
+    /// Returns `nil` when nothing was written, including when the durable write
+    /// failed, so no send starts for an undurable record. The quit flush
+    /// (`prepareForTermination()`, C-10.11) calls this directly so the record is
+    /// on disk before AppKit is answered.
+    func persistPendingABSProgress(force: Bool) -> ABSPendingProgressKey? {
         guard absSyncRemoteItemID != nil, let current = trustedABSPosition,
             makeAudiobookshelfService() != nil,
             let identity = absProgressLoadIdentity,
             let account = resolvedABSAccount(for: identity.serverID)
         else {
-            return
+            return nil
         }
         let now = Date().timeIntervalSince1970
         guard
             force
                 || ABSProgressSync.shouldPush(
                     now: now, lastPushAt: absLastPushAt, minInterval: 20, isPlaying: isPlaying)
-        else { return }
+        else { return nil }
         absLastPushAt = now
         let total = duration
         let finished = ABSProgressSync.isFinished(currentTime: current, duration: total)
         let key = ABSPendingProgressKey(
             serverID: identity.serverID, account: account, itemID: identity.itemID)
-        let coordinator = ensureABSProgressPushCoordinator()
+        // Attach the push coordinator, and its sign-out discard observer, before
+        // the record exists.
+        _ = ensureABSProgressPushCoordinator()
         guard
             case .success = absPendingProgressStore.upsert(
                 key: key,
@@ -223,10 +240,8 @@ extension MacPlayerModel {
                 duration: total,
                 isFinished: finished,
                 updatedAtMs: now * 1000)
-        else { return }
-        Task {
-            _ = await coordinator.flush(key: key)
-        }
+        else { return nil }
+        return key
     }
 
     func retryPendingABSProgressIfNeeded() {
