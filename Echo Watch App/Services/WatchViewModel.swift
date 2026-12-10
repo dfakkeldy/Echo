@@ -1293,8 +1293,9 @@ class WatchViewModel: NSObject, WCSessionDelegate {
 
     func queueVoiceBookmark(fileURL: URL) async throws {
         // Use transferFile instead of inline Data to avoid the ~65KB payload
-        // limit of sendMessage / transferUserInfo. The phone-side
-        // WatchCommandRouter.handleFile(_:) already handles this path.
+        // limit of sendMessage / transferUserInfo. The phone stages the file
+        // durably in WatchSyncManager before its delegate returns, then
+        // WatchCommandRouter.drainReceivedFiles(from:) applies it.
         var metadata = try bookmarkPayload(command: "addWatchVoiceBookmark")
         metadata["voiceMemoFileName"] = fileURL.lastPathComponent
 

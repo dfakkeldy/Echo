@@ -75,6 +75,25 @@ struct WatchConnectivityIsolationTests {
         )
     }
 
+    /// C-9(1): WatchConnectivity deletes a received file as soon as the
+    /// delegate returns. `WCSessionFile` cannot be built in a test, so guard
+    /// the ordering at the source: stage synchronously, then hop to the actor.
+    @Test func phoneStagesReceivedWatchFileBeforeLeavingTheDelegate() throws {
+        let source = try Self.source(at: "EchoCore/Services/WatchSyncManager.swift")
+        let didReceiveFile = try Self.slice(
+            of: source,
+            after: "func session(_ session: WCSession, didReceive file: WCSessionFile)",
+            until: "func session("
+        )
+
+        let stage = try #require(didReceiveFile.range(of: "receivedFileStore.stage("))
+        let hop = try #require(didReceiveFile.range(of: "Task {"))
+        #expect(
+            stage.lowerBound < hop.lowerBound,
+            "The received file must be staged before the delegate returns, not inside a Task."
+        )
+    }
+
     private static func source(at relativePath: String) throws -> String {
         var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 

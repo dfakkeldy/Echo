@@ -55,4 +55,42 @@ struct WidgetBookmarkDrainTests {
         // The staged entry is cleared so it is never re-imported.
         #expect(appGroup.data(forKey: appGroupKey) == nil)
     }
+
+    @Test("A redelivered Watch capture keeps the Watch's id and merges into one bookmark")
+    func redeliveredWatchCaptureMergesIntoOneBookmark() throws {
+        let model = PlayerModel()
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoWatchCapture-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.folderURL = folder
+        let storageKey = try #require(model.bookmarksStorageKey)
+        let appGroupKey = "bookmarks_\(storageKey)"
+
+        let suiteName = "com.echo.tests.watchcapture.\(UUID().uuidString)"
+        let appGroup = try #require(UserDefaults(suiteName: suiteName))
+        appGroup.removePersistentDomain(forName: suiteName)
+        defer { appGroup.removePersistentDomain(forName: suiteName) }
+        defer { UserDefaults.standard.removeObject(forKey: appGroupKey) }
+
+        let watchID = UUID()
+        let payload: [String: Any] = [
+            "bookmarkID": watchID.uuidString,
+            "bookmarkStorageKey": storageKey,
+            "timestamp": 42.0,
+            "voiceMemoFileName": "watch-memo.m4a",
+        ]
+
+        // A re-drained or redelivered capture arrives twice.
+        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
+        #expect(model.addWatchBookmark(from: payload, appGroupDefaults: appGroup))
+
+        let matching = model.bookmarkStore.bookmarks.filter { $0.id == watchID }
+        #expect(matching.count == 1)
+        #expect(matching.first?.voiceMemoFileName == "watch-memo.m4a")
+        #expect(matching.first?.timestamp == 42)
+
+        // Without a book key nothing can be staged, and the caller is told so.
+        #expect(!model.addWatchBookmark(from: ["timestamp": 1.0], appGroupDefaults: appGroup))
+    }
 }

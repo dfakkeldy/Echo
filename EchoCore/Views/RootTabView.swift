@@ -689,6 +689,7 @@ struct RootTabView: View {
                 // Widget/Siri "Create Bookmark" can only stage into the App Group;
                 // pull those into the real per-book store now that we're foreground.
                 model.drainPendingWidgetBookmarks()
+                model.drainWatchReceivedFiles()
                 model.retryPendingABSProgressIfNeeded()
                 Task { await autoExport.retryPendingIfAny() }
             } else if newPhase == .background || newPhase == .inactive {

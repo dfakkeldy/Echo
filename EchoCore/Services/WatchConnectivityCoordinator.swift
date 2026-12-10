@@ -43,8 +43,9 @@ final class WatchConnectivityCoordinator: WatchCommandRoutingFacade {
     func cancelSleepTimer() { playerModel?.cancelSleepTimer() }
     func toggleSleepTimer() { playerModel?.toggleSleepTimer() }
     func addBookmarkFromWatchCommand() { playerModel?.addBookmarkFromWatchCommand() }
-    func addWatchBookmark(from payload: [String: Any]) {
-        playerModel?.addWatchBookmark(from: payload)
+    @discardableResult
+    func addWatchBookmark(from payload: [String: Any]) -> Bool {
+        playerModel?.addWatchBookmark(from: payload) ?? false
     }
     func markPassageFromWatchCommand() { playerModel?.markPassageAtCurrentTime() }
     func gradeFlashcard(cardID: String, grade: Int) {

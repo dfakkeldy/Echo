@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
-import WatchConnectivity
 import os.log
 
 @MainActor
@@ -30,7 +29,11 @@ protocol WatchCommandRoutingFacade: AnyObject {
     func cancelSleepTimer()
     func toggleSleepTimer()
     func addBookmarkFromWatchCommand()
-    func addWatchBookmark(from payload: [String: Any])
+    /// Stages a Watch bookmark for the bookmark store. Returns `false` when
+    /// the payload could not be staged (no book key, or the staging write
+    /// failed), so a durable caller can keep its copy and retry.
+    @discardableResult
+    func addWatchBookmark(from payload: [String: Any]) -> Bool
     func markPassageFromWatchCommand()
     func gradeFlashcard(cardID: String, grade: Int)
     func watchStateContext() -> [String: Any]
@@ -40,10 +43,15 @@ protocol WatchCommandRoutingFacade: AnyObject {
 @MainActor
 final class WatchCommandRouter {
     private let facade: WatchCommandRoutingFacade
+    private let voiceMemoDirectory: () -> URL
     private var inboxPlayback: (id: String, book: String?, track: String?, expires: Date)?
 
-    init(facade: WatchCommandRoutingFacade) {
+    init(
+        facade: WatchCommandRoutingFacade,
+        voiceMemoDirectory: @escaping () -> URL = Bookmark.legacyVoiceMemoDirectory
+    ) {
         self.facade = facade
+        self.voiceMemoDirectory = voiceMemoDirectory
     }
 
     func route(message: [String: Any], replyHandler: (([String: Any]) -> Void)? = nil) {
@@ -209,34 +217,61 @@ final class WatchCommandRouter {
         route(message: message)
     }
 
-    func handleFile(_ file: WCSessionFile) {
-        guard let command = file.metadata?[WatchMessageKey.command] as? String,
-            command == "addWatchVoiceBookmark"
-        else {
-            return
+    /// Applies every Watch file that `WatchSyncManager` staged in `store`.
+    ///
+    /// The delegate already moved each file out of WatchConnectivity's reach
+    /// before returning (C-9(1)); this runs later on the main actor, on launch,
+    /// on foreground and after each delivery. An entry is removed only after
+    /// the bookmark store accepted it. A failed copy or a refused bookmark
+    /// keeps the entry for the next drain. Re-applying an entry is safe: it
+    /// carries the Watch's `bookmarkID`, and the bookmark merge dedupes by id.
+    /// Returns the number of entries applied and removed.
+    @discardableResult
+    func drainReceivedFiles(from store: WatchReceivedFileStore) -> Int {
+        var applied = 0
+        for entry in store.pendingEntries() where apply(entry) {
+            do {
+                try store.complete(entry)
+                applied += 1
+            } catch {
+                os_log(
+                    .error, "Watch file entry applied but not cleared: %{private}@",
+                    error.localizedDescription)
+            }
+        }
+        return applied
+    }
+
+    /// Returns `true` when the entry is done with: applied, or a command that
+    /// does not travel as a file (dropped, as before C-9(1)).
+    private func apply(_ entry: WatchReceivedFileStore.Entry) -> Bool {
+        guard entry.command == "addWatchVoiceBookmark" else {
+            os_log(.error, "Dropped a Watch file with an unsupported command")
+            return true
         }
 
         let fileName =
-            (file.metadata?["voiceMemoFileName"] as? String) ?? file.fileURL.lastPathComponent
+            (entry.metadata["voiceMemoFileName"] as? String) ?? entry.originalFileName
         let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
-        let destinationURL = Bookmark.legacyVoiceMemoDirectory().appendingPathComponent(
-            safeFileName)
+        let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
 
         do {
             if FileManager.default.fileExists(atPath: destinationURL.path) {
                 try FileManager.default.removeItem(at: destinationURL)
             }
-            try FileManager.default.copyItem(at: file.fileURL, to: destinationURL)
+            // Copy, not move: the staged file must survive until the bookmark
+            // is accepted, so a failure below can still retry.
+            try FileManager.default.copyItem(at: entry.fileURL, to: destinationURL)
         } catch {
             os_log(
-                .error, "Watch voice bookmark copy failed: %{private}@", error.localizedDescription)
-            return
+                .error, "Watch voice bookmark copy failed; kept for retry: %{private}@",
+                error.localizedDescription)
+            return false
         }
 
-        var metadata = file.metadata ?? [:]
+        var metadata = entry.metadata
         metadata["voiceMemoFileName"] = safeFileName
-
-        self.facade.addWatchBookmark(from: metadata)
+        return facade.addWatchBookmark(from: metadata)
     }
 
     private func addWatchVoiceBookmark(from payload: [String: Any]) {
@@ -247,8 +282,7 @@ final class WatchCommandRouter {
         let fileName =
             (payload["voiceMemoFileName"] as? String) ?? "watch-memo-\(UUID().uuidString).m4a"
         let safeFileName = URL(fileURLWithPath: fileName).lastPathComponent
-        let destinationURL = Bookmark.legacyVoiceMemoDirectory().appendingPathComponent(
-            safeFileName)
+        let destinationURL = voiceMemoDirectory().appendingPathComponent(safeFileName)
         var metadata = payload
         metadata["voiceMemoFileName"] = safeFileName
         metadata.removeValue(forKey: "voiceMemoData")

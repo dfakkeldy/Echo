@@ -15,10 +15,6 @@ nonisolated private struct WatchConnectivityReplyHandler: @unchecked Sendable {
     }
 }
 
-nonisolated private struct WatchConnectivityFile: @unchecked Sendable {
-    let value: WCSessionFile
-}
-
 struct WatchDurableContextPolicy {
     var minimumProgressInterval: TimeInterval
     private var lastDurableContextRefresh: Date?
@@ -122,8 +118,14 @@ final class WatchSyncManager: NSObject, WCSessionDelegate {
     /// can be stale — the router applies stricter filtering to them.
     var onQueuedMessage: (([String: Any]) -> Void)?
 
-    /// Called when a file (voice memo) is received from the Watch.
-    var onReceiveFile: ((WCSessionFile) -> Void)?
+    /// Called on the main actor when files from the Watch (voice memos) may be
+    /// waiting in `receivedFileStore`: after each delivery is staged and once
+    /// the session activates (launch). The owner drains the store.
+    var onReceivedFilesStaged: (() -> Void)?
+
+    /// Durable landing zone for `transferFile` deliveries. The delegate stages
+    /// into it synchronously, before WatchConnectivity deletes the file.
+    nonisolated let receivedFileStore: WatchReceivedFileStore
 
     /// Called when the Watch sends application context (e.g. on app launch).
     var onReceiveApplicationContext: (([String: Any]) -> Void)?
@@ -143,7 +145,8 @@ final class WatchSyncManager: NSObject, WCSessionDelegate {
 
     // MARK: - Init
 
-    override init() {
+    init(receivedFileStore: WatchReceivedFileStore = .standard) {
+        self.receivedFileStore = receivedFileStore
         super.init()
         setup()
     }
@@ -274,6 +277,8 @@ final class WatchSyncManager: NSObject, WCSessionDelegate {
         Task { @MainActor [weak self] in
             WatchInboxRelay.shared.start()
             self?.syncToWatch()
+            // Files staged before a crash or termination are applied now.
+            self?.onReceivedFilesStaged?()
         }
     }
 
@@ -323,9 +328,18 @@ final class WatchSyncManager: NSObject, WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
-        let payload = WatchConnectivityFile(value: file)
-        Task { @MainActor [weak self, payload] in
-            self?.onReceiveFile?(payload.value)
+        // WatchConnectivity deletes `file.fileURL` as soon as this method
+        // returns, so stage it durably *before* returning. Hopping to a Task
+        // first (the old behaviour) raced that deletion and lost the memo.
+        do {
+            try receivedFileStore.stage(fileAt: file.fileURL, metadata: file.metadata)
+        } catch {
+            os_log(
+                .fault, "Watch file could not be staged and will be lost: %{private}@",
+                error.localizedDescription)
+        }
+        Task { @MainActor [weak self] in
+            self?.onReceivedFilesStaged?()
         }
     }
 

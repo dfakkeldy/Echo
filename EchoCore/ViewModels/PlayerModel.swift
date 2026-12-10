@@ -880,6 +880,14 @@ final class PlayerModel {
         }
     }
 
+    /// Applies voice-memo bookmarks the Watch sent with `transferFile`.
+    /// `WatchSyncManager` already staged each delivery durably; this runs after
+    /// each delivery, on session activation, when the database installs and on
+    /// foreground, so a capture interrupted by termination is recovered.
+    func drainWatchReceivedFiles() {
+        watchCommandRouter.drainReceivedFiles(from: watchSyncManager.receivedFileStore)
+    }
+
     /// Optional database service for SQL persistence.
     /// Set externally to enable SQL-backed bookmark storage.
     var databaseService: DatabaseService? {
@@ -891,6 +899,7 @@ final class PlayerModel {
             if let db = newValue {
                 sessionRecorder = PlaybackSessionRecorder(writer: db.writer, database: db)
                 retryPendingABSProgressIfNeeded()
+                drainWatchReceivedFiles()
             } else {
                 sessionRecorder = nil
             }
@@ -915,8 +924,8 @@ final class PlayerModel {
         watchSyncManager.onReceiveApplicationContext = { [weak self] context in
             self?.watchCommandRouter.route(message: context)
         }
-        watchSyncManager.onReceiveFile = { [weak self] file in
-            self?.watchCommandRouter.handleFile(file)
+        watchSyncManager.onReceivedFilesStaged = { [weak self] in
+            self?.drainWatchReceivedFiles()
         }
         watchSyncManager.stateProvider = { [weak self] in
             self?.watchStateContext() ?? [:]
