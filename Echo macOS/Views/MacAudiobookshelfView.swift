@@ -215,6 +215,10 @@ final class MacAudiobookshelfViewModel {
     /// active one, clears its Keychain tokens, deletes its DB row. Mirrors
     /// the old `disconnect()` but targets a specific server.
     func removeSavedServer(_ saved: ABSServerRecord) async {
+        // C-3b: discard pending progress records, cancel in-flight sends, and await their exit
+        // before clearing credentials or deleting the server record.
+        await ABSPendingProgressStore.shared.discardAndDrain(
+            serverID: saved.id, account: saved.username)
         let wasActive = saved.id == connectionIdentity.activeServerID
         if wasActive { clearBrowseModel() }
         if wasActive, let svc = service {

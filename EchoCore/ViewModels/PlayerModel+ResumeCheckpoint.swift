@@ -171,6 +171,18 @@ extension PlayerModel {
         case .none:
             break
         }
+
+        // C-3b: drive throttled ABS progress push and retry any pending ABS records from C-2's
+        // committed checkpoints (pause/background/bookSwitch/trackChange push explicitly).
+        if outcome.isCommitted {
+            switch checkpoint.reason {
+            case .periodicWall, .periodicMedia, .seek, .chapterChange, .manualRetry:
+                maybePushABSProgress()
+                retryPendingABSProgressIfNeeded()
+            case .pause, .background, .bookSwitch, .trackChange:
+                break
+            }
+        }
     }
 }
 #endif

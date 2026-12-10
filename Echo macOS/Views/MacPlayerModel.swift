@@ -144,7 +144,12 @@ final class MacPlayerModel {
     private(set) var bookmarkStore = BookmarkStore()
     /// Database service for bookmark persistence. Set by the app entry point.
     var dbService: DatabaseService? {
-        didSet { configureStudyCheckpoint() }
+        didSet {
+            configureStudyCheckpoint()
+            if dbService != nil {
+                retryPendingABSProgressIfNeeded()
+            }
+        }
     }
 
     // MARK: - Shared Services (Phase 3)
@@ -273,11 +278,15 @@ final class MacPlayerModel {
     // MARK: - Audiobookshelf two-way sync (see MacPlayerModel+Audiobookshelf.swift)
     @ObservationIgnored var absService: AudiobookshelfService?
     @ObservationIgnored var absServiceServerID: String?
+    @ObservationIgnored var absServiceCacheByServerID: [String: AudiobookshelfService] = [:]
     @ObservationIgnored var absProgressTrust = ABSProgressTrust()
     @ObservationIgnored var absRestorePending = false
     @ObservationIgnored var absSyncBookServerID: String?
+    @ObservationIgnored var absSyncBookAccount: String?
     @ObservationIgnored var absSyncRemoteItemID: String?
     @ObservationIgnored var absLastPushAt: TimeInterval?
+    @ObservationIgnored var absPendingProgressStore: ABSPendingProgressStore = .shared
+    @ObservationIgnored var absProgressPushCoordinator: ABSProgressPushCoordinator?
 
     init() {
         migrateFromStandardUserDefaults()

@@ -67,12 +67,22 @@ extension PlayerModel {
         absService?.invalidate()  // release any previously-cached delegate session
         absService = service  // cache the warm instance (access token + refresh serialization)
         absServiceServerID = serverID
+        absServiceCacheByServerID[serverID] = service
         return record
     }
 
     @discardableResult
     func disconnectAudiobookshelf(_ server: ABSServerRecord) async throws -> ABSSignOutResult {
         absRemoteSignOutWarning = nil
+
+        // C-3b: discard pending progress records, cancel in-flight sends, and await their exit
+        // before revoking credentials so in-flight retries cannot race sign-out.
+        if let coordinator = absProgressPushCoordinator {
+            await coordinator.discardPending(serverID: server.id, account: server.username)
+        } else {
+            await absPendingProgressStore.discardAndDrain(
+                serverID: server.id, account: server.username)
+        }
 
         let service = makeAudiobookshelfService(for: server)
         let signOutResult: ABSSignOutResult
@@ -95,8 +105,11 @@ extension PlayerModel {
             )
         }
 
-        absService = nil
-        absServiceServerID = nil
+        absServiceCacheByServerID.removeValue(forKey: server.id)
+        if absServiceServerID == server.id {
+            absService = nil
+            absServiceServerID = nil
+        }
 
         guard let dao = absServerDAO, let database = databaseService else {
             Self.absLogger.error(
@@ -145,6 +158,7 @@ extension PlayerModel {
 
     private func makeAudiobookshelfService(for server: ABSServerRecord) -> AudiobookshelfService? {
         if let cached = absService, absServiceServerID == server.id { return cached }
+        if let cached = absServiceCacheByServerID[server.id] { return cached }
         guard let url = URL(string: server.baseURL) else { return nil }
 
         let tokens = ABSTokenStore(serverID: server.id)
@@ -153,9 +167,11 @@ extension PlayerModel {
             expectedHost: host, pinnedSHA256: tokens.pinnedCertificateSHA256)
         let service = AudiobookshelfService(
             baseURL: url, tokens: tokens, session: session, trustDelegate: delegate)
-        absService?.invalidate()
-        absService = service
-        absServiceServerID = server.id
+        absServiceCacheByServerID[server.id] = service
+        if (try? absServerDAO?.current())?.id == server.id {
+            absService = service
+            absServiceServerID = server.id
+        }
         return service
     }
 
@@ -173,6 +189,11 @@ extension PlayerModel {
             let server = try? dao.current(),
             let url = URL(string: server.baseURL)
         else { return nil }
+        if let cached = absServiceCacheByServerID[server.id] {
+            absService = cached
+            absServiceServerID = server.id
+            return cached
+        }
         let tokens = ABSTokenStore(serverID: server.id)
         let host = url.host?.lowercased() ?? ""
         let (session, delegate) = ABSURLSession.make(
@@ -181,6 +202,7 @@ extension PlayerModel {
             baseURL: url, tokens: tokens, session: session, trustDelegate: delegate)
         absService = service
         absServiceServerID = server.id
+        absServiceCacheByServerID[server.id] = service
         return service
     }
 
@@ -207,6 +229,7 @@ extension PlayerModel {
     func refreshABSSyncIdentity() {
         absLastPushAt = nil
         absSyncBookServerID = nil
+        absSyncBookAccount = nil
         guard let db = databaseService,
             let id = bookIdentityURL?.absoluteString,
             let record = try? AudiobookDAO(db: db.writer).get(id)
@@ -216,6 +239,10 @@ extension PlayerModel {
         }
         absSyncRemoteItemID = record.sourceType == "audiobookshelf" ? record.remoteItemID : nil
         absSyncBookServerID = record.serverID
+        if let serverID = record.serverID {
+            absSyncBookAccount =
+                (try? absServerDAO?.all())?.first(where: { $0.id == serverID })?.username
+        }
     }
 
     var canSaveABSCheckpoint: Bool {
@@ -248,20 +275,107 @@ extension PlayerModel {
             generation: state.absProgressTrust.generation)
     }
 
-    /// Throttled push of the current book-absolute position to ABS. No-op for non-ABS books.
-    func maybePushABSProgress(force: Bool = false) {
-        guard absSyncRemoteItemID != nil, canPushABSPosition,
-            let service = makeAudiobookshelfService(),
-            let identity = absProgressLoadIdentity
+    private func resolvedABSServer(serverID: String, account: String?) -> ABSServerRecord? {
+        guard let servers = try? absServerDAO?.all() else { return nil }
+        return servers.first { server in
+            server.id == serverID && (account == nil || server.username == account)
+        }
+    }
+
+    private func resolvedABSAccount(for serverID: String) -> String? {
+        if let cached = absSyncBookAccount, absSyncBookServerID == serverID {
+            return cached
+        }
+        let account = resolvedABSServer(serverID: serverID, account: nil)?.username
+        if absSyncBookServerID == serverID {
+            absSyncBookAccount = account
+        }
+        return account
+    }
+
+    func ensureABSProgressPushCoordinator() -> ABSProgressPushCoordinator {
+        if let existing = absProgressPushCoordinator { return existing }
+        let coordinator = ABSProgressPushCoordinator(
+            store: absPendingProgressStore,
+            sendPatch: { [weak self] record in
+                try await self?.sendPendingABSProgressRecord(record)
+            },
+            fetchRemote: { [weak self] key in
+                try await self?.fetchRemoteABSProgress(for: key)
+            },
+            onRemoteWon: { [weak self] key, remoteTime in
+                await self?.applyRemoteProgressWonDuringRetry(for: key, remoteTime: remoteTime)
+            })
+        absProgressPushCoordinator = coordinator
+        return coordinator
+    }
+
+    private func sendPendingABSProgressRecord(_ record: ABSPendingProgressRecord) async throws {
+        guard
+            let server = resolvedABSServer(
+                serverID: record.key.serverID, account: record.key.account),
+            let service = makeAudiobookshelfService(for: server)
         else {
+            // The account/server is no longer configured (signed out or deleted).
+            absPendingProgressStore.discard(
+                serverID: record.key.serverID, account: record.key.account)
             return
+        }
+        try await service.patchProgress(
+            itemID: record.key.itemID,
+            currentTime: record.currentTime,
+            duration: record.duration,
+            isFinished: record.isFinished)
+    }
+
+    private func fetchRemoteABSProgress(
+        for key: ABSPendingProgressKey
+    ) async throws -> ABSRemoteProgressSnapshot? {
+        guard
+            let server = resolvedABSServer(serverID: key.serverID, account: key.account),
+            let service = makeAudiobookshelfService(for: server)
+        else {
+            absPendingProgressStore.discard(serverID: key.serverID, account: key.account)
+            return nil
+        }
+        guard let remote = try await service.getProgress(itemID: key.itemID) else {
+            return nil
+        }
+        return ABSRemoteProgressSnapshot(
+            currentTime: remote.currentTime,
+            updatedAtMs: remote.lastUpdate.map(Double.init))
+    }
+
+    private func applyRemoteProgressWonDuringRetry(
+        for key: ABSPendingProgressKey,
+        remoteTime: Double
+    ) {
+        guard let identity = absProgressLoadIdentity,
+            identity.serverID == key.serverID,
+            identity.itemID == key.itemID,
+            resolvedABSAccount(for: identity.serverID) == key.account
+        else { return }
+        seekToBookTimeFromABS(remoteTime)
+    }
+
+    /// Builds a pending progress payload if the currently-loaded ABS book is eligible to push.
+    private func makeCurrentABSPushRequest(force: Bool) -> (
+        key: ABSPendingProgressKey, currentTime: Double, duration: Double, isFinished: Bool,
+        updatedAtMs: Double
+    )? {
+        guard absSyncRemoteItemID != nil, canPushABSPosition,
+            makeAudiobookshelfService() != nil,
+            let identity = absProgressLoadIdentity,
+            let account = resolvedABSAccount(for: identity.serverID)
+        else {
+            return nil
         }
         let now = Date().timeIntervalSince1970
         guard
             force
                 || ABSProgressSync.shouldPush(
                     now: now, lastPushAt: absLastPushAt, minInterval: 20, isPlaying: isPlaying)
-        else { return }
+        else { return nil }
         absLastPushAt = now
         let current = cumulativePlaybackTime
         // Whole-book duration: `current` is book-absolute (cumulativePlaybackTime),
@@ -270,26 +384,97 @@ extension PlayerModel {
         // first track (CODE_AUDIT §5.20).
         let duration = state.effectiveBookDuration
         let finished = ABSProgressSync.isFinished(currentTime: current, duration: duration)
-        Task { [weak self] in
-            guard let self, self.absService === service,
-                (try? self.absServerDAO?.current())?.id == identity.serverID
-            else { return }
-            try? await service.patchProgress(
-                itemID: identity.itemID, currentTime: current, duration: duration,
-                isFinished: finished)
+        let key = ABSPendingProgressKey(
+            serverID: identity.serverID, account: account, itemID: identity.itemID)
+        return (key, current, duration, finished, now * 1000)
+    }
+
+    /// Throttled push of the current book-absolute position to ABS through the durable per-item
+    /// serial coordinator. No-op for non-ABS books or untrusted restore positions.
+    func maybePushABSProgress(force: Bool = false) {
+        guard let request = makeCurrentABSPushRequest(force: force) else { return }
+        let coordinator = ensureABSProgressPushCoordinator()
+        // Persist durably before starting any send so uncertain outcomes always have a durable
+        // pending record on disk for retry.
+        guard
+            case .success = absPendingProgressStore.upsert(
+                key: request.key,
+                currentTime: request.currentTime,
+                duration: request.duration,
+                isFinished: request.isFinished,
+                updatedAtMs: request.updatedAtMs)
+        else { return }
+        Task {
+            _ = await coordinator.flush(key: request.key)
         }
     }
 
-    /// On ABS-book load: pull ABS progress, reconcile vs local, and either re-seek (single-track
-    /// only in v1) or push local. Runs async after the normal local restore; never blocks playback.
+    /// Retries any persisted pending ABS progress records across configured servers.
+    func retryPendingABSProgressIfNeeded() {
+        guard !absPendingProgressStore.allRecords().isEmpty else { return }
+        let coordinator = ensureABSProgressPushCoordinator()
+        Task {
+            await coordinator.retryPending()
+        }
+    }
+
+    /// Persists the current ABS position (if eligible) and flushes pending ABS progress inside
+    /// an iOS background task so the OS gives the request time to finish when backgrounding.
+    func pushABSProgressInBackground() {
+        let currentRequest = makeCurrentABSPushRequest(force: true)
+        if let request = currentRequest {
+            _ = absPendingProgressStore.upsert(
+                key: request.key,
+                currentTime: request.currentTime,
+                duration: request.duration,
+                isFinished: request.isFinished,
+                updatedAtMs: request.updatedAtMs)
+        }
+        guard !absPendingProgressStore.allRecords().isEmpty else { return }
+
+        let coordinator = ensureABSProgressPushCoordinator()
+        let startTask =
+            absBackgroundTaskStarter
+            ?? { name, expiration in
+                UIApplication.shared.beginBackgroundTask(
+                    withName: name, expirationHandler: expiration)
+            }
+        let endTask =
+            absBackgroundTaskEnder
+            ?? { identifier in
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+
+        let handle = ABSProgressBackgroundTaskHandle(
+            name: "ABS progress sync", start: startTask, end: endTask)
+
+        Task { @MainActor in
+            defer { handle.finish() }
+            await coordinator.retryPending()
+        }
+    }
+
+    /// On ABS-book load: pull ABS progress, reconcile vs local (including any durable pending
+    /// record from an offline session), and either re-seek or push local. Runs async after the
+    /// normal local restore; never blocks playback.
     func reconcileABSProgressOnLoad() {
         guard absSyncRemoteItemID != nil, state.absRestoreComplete,
             state.pendingBookTimeSeek == nil, let service = makeAudiobookshelfService(),
             let identity = absProgressLoadIdentity, let folder = folderURL
         else { return }
-        let localUpdatedAt =
+        let account = resolvedABSAccount(for: identity.serverID)
+        let pendingKey = account.map {
+            ABSPendingProgressKey(
+                serverID: identity.serverID, account: $0, itemID: identity.itemID)
+        }
+        let pendingRecord = pendingKey.flatMap { absPendingProgressStore.record(for: $0) }
+        let manifestUpdatedAt =
             canPushABSPosition
             ? PlaylistManifestService.read(from: folder)?.playbackState.updatedAt : nil
+        let effectiveLocal = ABSProgressReconciler.effectiveLocalProgress(
+            localTime: cumulativePlaybackTime,
+            localUpdatedAt: manifestUpdatedAt,
+            pending: canPushABSPosition ? pendingRecord : nil)
         let hasCheckpoint =
             persistence.getBookProgress(
                 for: identity.bookID, folderURL: persistenceFolderURL) != nil
@@ -312,17 +497,24 @@ extension PlayerModel {
             }
             let decision = ABSProgressReconciler.decideForLoad(
                 requested: identity, current: current,
-                localTime: self.cumulativePlaybackTime, localUpdatedAt: localUpdatedAt,
+                localTime: effectiveLocal.time, localUpdatedAt: effectiveLocal.updatedAt,
                 localPositionTrusted: self.canPushABSPosition,
                 remoteTime: remote?.currentTime,
                 remoteUpdatedAt: remote?.lastUpdate.map(Double.init))
             switch decision {
             case .seekLocalTo(let target):
+                if let pendingKey, let pendingRecord {
+                    await self.ensureABSProgressPushCoordinator().discardPending(
+                        for: pendingKey, upToSequence: pendingRecord.sequenceNumber)
+                }
                 self.seekToBookTimeFromABS(target)
             case .pushLocal:
                 self.maybePushABSProgress(force: true)
             case .noop:
-                break
+                if let pendingKey, let pendingRecord {
+                    await self.ensureABSProgressPushCoordinator().discardPending(
+                        for: pendingKey, upToSequence: pendingRecord.sequenceNumber)
+                }
             }
         }
     }
@@ -372,5 +564,31 @@ extension PlayerModel {
             try await importer.prepareLocalFolder(for: item)
         }
         loadFolder(book.folderURL, autoplay: false)
+    }
+}
+
+@MainActor
+private final class ABSProgressBackgroundTaskHandle {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private let endTask: (UIBackgroundTaskIdentifier) -> Void
+
+    init(
+        name: String,
+        start: (String, @escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier,
+        end: @escaping (UIBackgroundTaskIdentifier) -> Void
+    ) {
+        self.endTask = end
+        self.identifier = start(name) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.finish()
+            }
+        }
+    }
+
+    func finish() {
+        guard identifier != .invalid else { return }
+        let active = identifier
+        identifier = .invalid
+        endTask(active)
     }
 }
