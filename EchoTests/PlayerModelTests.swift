@@ -62,6 +62,222 @@ struct PlayerModelTests {
         #expect(model.persistence.getBookProgress(for: book.absoluteString) == nil)
     }
 
+    @Test func interruptionAndRouteDisconnectSaveResumeCheckpoint() async throws {
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let book = audioURL.appendingPathExtension("checkpoint-book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 12.0).get()
+        model.seedResumeCheckpointBaseline(position: 0)
+
+        nonisolated(unsafe) var saved: [ResumeCheckpoint] = []
+        let queue = DispatchQueue(label: "com.echo.tests.playerModel.interruption")
+        model.resumeCheckpointWriter = ResumeCheckpointWriter(queue: queue) { checkpoint in
+            saved.append(checkpoint)
+            return .success(())
+        }
+
+        // P1: Phone-call interruption pauses playback and writes a durable checkpoint.
+        model.playbackController.audioEngineInterruptionBegan(model.audioEngine)
+        #expect(saved.count == 1)
+        #expect(saved.last?.reason == .pause)
+        #expect(saved.last?.offset == 12.0)
+
+        // P2: Audio route disconnect pauses playback and writes a durable checkpoint.
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 24.0).get()
+        model.playbackController.audioEngineOutputDeviceDisconnected(model.audioEngine)
+        #expect(saved.count == 2)
+        #expect(saved.last?.reason == .pause)
+        #expect(saved.last?.offset == 24.0)
+    }
+
+    @Test func threeConsecutiveCheckpointFailuresSurfaceVisibleErrorAndCommitClearsIt() async throws {
+        struct WriteFailure: Error {}
+        nonisolated final class FailToggle: @unchecked Sendable {
+            var shouldFail = true
+        }
+
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let book = audioURL.appendingPathExtension("checkpoint-failure-book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 10.0).get()
+        model.seedResumeCheckpointBaseline(position: 0)
+
+        let toggle = FailToggle()
+        let queue = DispatchQueue(label: "com.echo.tests.playerModel.failures")
+        model.resumeCheckpointWriter = ResumeCheckpointWriter(queue: queue) { _ in
+            toggle.shouldFail ? .failure(WriteFailure()) : .success(())
+        }
+
+        model.pause()
+        #expect(model.resumeCheckpointError == nil)
+        model.pause()
+        #expect(model.resumeCheckpointError == nil)
+        model.pause()
+        #expect(model.resumeCheckpointError != nil)
+
+        toggle.shouldFail = false
+        model.pause()
+        #expect(model.resumeCheckpointError == nil)
+    }
+
+    @Test func incompleteRestoreBlocksAutomaticTickCheckpointsForLocalAndABSBooks() async throws {
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 60)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let book = audioURL.appendingPathExtension("local-restore-book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 25.0).get()
+
+        nonisolated(unsafe) var saved: [ResumeCheckpoint] = []
+        let queue = DispatchQueue(label: "com.echo.tests.playerModel.restoreGuard")
+        model.resumeCheckpointWriter = ResumeCheckpointWriter(queue: queue) { checkpoint in
+            saved.append(checkpoint)
+            return .success(())
+        }
+        var now: TimeInterval = 0
+        model.resumeCheckpointWallClock = { now }
+
+        // Local book before absRestoreComplete: tick must write nothing.
+        model.state.absRestoreComplete = false
+        model.handlePlaybackTickForResumeCheckpoint()
+        model.resumeCheckpointWriter.flush()
+        #expect(saved.isEmpty)
+
+        // Local book with pendingBookTimeSeek: tick must still write nothing.
+        model.state.absRestoreComplete = true
+        model.state.pendingBookTimeSeek = 40.0
+        model.seedResumeCheckpointBaseline(position: 0)
+        now = 20
+        model.handlePlaybackTickForResumeCheckpoint()
+        model.resumeCheckpointWriter.flush()
+        #expect(saved.isEmpty)
+
+        // ABS book with incomplete restore: tick must write nothing.
+        model.state.pendingBookTimeSeek = nil
+        model.absSyncRemoteItemID = "remote-1"
+        model.state.absProgressTrust.beginLoad()
+        now = 40
+        model.handlePlaybackTickForResumeCheckpoint()
+        model.resumeCheckpointWriter.flush()
+        #expect(saved.isEmpty)
+    }
+
+    @Test func restoreSeekCrossingChapterDoesNotBumpManifestUpdatedAtBeforeReconcile() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EchoRestoreUpdatedAt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 60)
+        let trackURL = folder.appendingPathComponent("01.m4a")
+        try FileManager.default.moveItem(at: audioURL, to: trackURL)
+
+        let originalUpdatedAt: Double = 1_700_000_000_000
+        let manifest = EchoPlaylistManifest(
+            version: 1,
+            title: "Restore Book",
+            author: nil,
+            tracks: [.init(file: "01.m4a", title: "Part 1", duration: 60, enabled: true)],
+            playbackState: .init(
+                lastTrackId: trackURL.absoluteString,
+                lastPosition: 35.0,
+                speed: 1.0,
+                loopMode: "off",
+                updatedAt: originalUpdatedAt
+            ),
+            bookmarks: nil
+        )
+        try PlaylistManifestService.write(manifest, to: folder).get()
+
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let track = Track(url: trackURL, title: "Part 1")
+        model.state.folderURL = folder
+        model.state.bookIdentityURL = folder
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.state.chapters = [
+            Chapter(index: 0, title: "Ch 1", startSeconds: 0, endSeconds: 20, isEnabled: true),
+            Chapter(index: 1, title: "Ch 2", startSeconds: 20, endSeconds: 60, isEnabled: true),
+        ]
+        model.state.currentChapterIndex = 0
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: trackURL, startTime: 0).get()
+
+        // Trigger the real onDurationLoaded restore path (which seeks from Ch 1 @ 0s to Ch 2 @ 35s).
+        model.suspendResumeCheckpointsForRestore()
+        model.chapterLoadingCoordinator.onDurationLoaded?(60)
+        model.resumeCheckpointWriter.flush()
+
+        let afterRestore = try #require(PlaylistManifestService.read(from: folder))
+        #expect(afterRestore.playbackState.updatedAt == originalUpdatedAt)
+        #expect(afterRestore.playbackState.lastPosition == 35.0)
+        #expect(model.state.currentChapterIndex == 1)
+    }
+
+    @Test func deliberateRestartAtZeroAndChapterChangeWriteCheckpointsThroughRealHooks()
+        async throws
+    {
+        let audioURL = try await SilentAudioFixture.makeSilentM4A(seconds: 60)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        let model = PlayerModel()
+        defer { model.audioEngine.cleanup() }
+        let book = audioURL.appendingPathExtension("hooks-book")
+        let track = Track(url: audioURL, title: "Fixture")
+        model.state.bookIdentityURL = book
+        model.state.tracks = [track]
+        model.state.currentIndex = 0
+        model.state.chapters = [
+            Chapter(index: 0, title: "Ch 1", startSeconds: 0, endSeconds: 20, isEnabled: true),
+            Chapter(index: 1, title: "Ch 2", startSeconds: 20, endSeconds: 60, isEnabled: true),
+        ]
+        model.state.currentChapterIndex = 0
+        model.state.absRestoreComplete = true
+        model.audioEngine.configureAudioSession()
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 18.0).get()
+        model.seedResumeCheckpointBaseline(position: 18.0)
+
+        nonisolated(unsafe) var saved: [ResumeCheckpoint] = []
+        let queue = DispatchQueue(label: "com.echo.tests.playerModel.hooks")
+        model.resumeCheckpointWriter = ResumeCheckpointWriter(queue: queue) { checkpoint in
+            saved.append(checkpoint)
+            return .success(())
+        }
+
+        // Cross into Chapter 2 via updateCurrentChapterFromPlayerTime -> onChapterChanged hook.
+        try model.playbackController.replaceCurrentItem(with: audioURL, startTime: 22.0).get()
+        model.updateCurrentChapterFromPlayerTime()
+        model.resumeCheckpointWriter.flush()
+        #expect(saved.count == 1)
+        #expect(saved.last?.reason == .chapterChange)
+        #expect(saved.last?.offset == 22.0)
+
+        // Deliberate restart at 0 via seek(toSeconds: 0) -> coordinator_seekCompleted hook.
+        model.playbackController.seek(toSeconds: 0, chosenByUser: true)
+        model.resumeCheckpointWriter.flush()
+        #expect(saved.count == 2)
+        #expect(saved.last?.offset == 0.0)
+    }
+
     @Test("Selecting one MP3 from a folder resolves the whole sibling playlist")
     func selectedMP3ExpandsToSiblingPlaylist() throws {
         let folder = FileManager.default.temporaryDirectory

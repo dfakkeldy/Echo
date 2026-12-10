@@ -197,6 +197,8 @@ struct NowPlayingTab: View {
 
             playbackErrorSection
 
+            resumeCheckpointErrorSection
+
             narrationNudgeSection
 
             if !isAwaitingNarration {
@@ -273,6 +275,47 @@ struct NowPlayingTab: View {
             .padding(.horizontal, NowPlayingLayout.horizontalPadding)
             .padding(.top, 10)
             .accessibilityIdentifier("nowPlaying.playbackErrorBanner")
+        }
+    }
+
+    @ViewBuilder
+    private var resumeCheckpointErrorSection: some View {
+        if let message = model.resumeCheckpointError {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(model.resolvedThemeTint ?? .accentColor)
+                    .accessibilityHidden(true)
+
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button("Retry") {
+                    model.retryResumeCheckpoint()
+                }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    model.dismissResumeCheckpointError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Dismiss save error"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(model.coverTheme.chip, in: .rect(cornerRadius: 12))
+            .padding(.horizontal, NowPlayingLayout.horizontalPadding)
+            .padding(.top, 10)
+            .accessibilityIdentifier("nowPlaying.resumeCheckpointErrorBanner")
         }
     }
 

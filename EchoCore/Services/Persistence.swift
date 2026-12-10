@@ -23,7 +23,8 @@ struct Persistence {
     static let securityScopedBookmarkDefaultsKey = "EchoAudiobooks.selection.bookmark"
     static let lastLibraryBookIDDefaultsKey = "EchoAudiobooks.library.lastBookID"
 
-    private let defaults: UserDefaults
+    private let defaultsBox: SendableUserDefaultsBox
+    private var defaults: UserDefaults { defaultsBox.defaults }
     private let saveSecurityScopedBookmarkData: (Data) -> Bool
     private let loadSecurityScopedBookmarkData: () -> Data?
     private let bookmarkKey = Self.securityScopedBookmarkDefaultsKey
@@ -37,15 +38,18 @@ struct Persistence {
             KeychainStore.data(for: .securityScopedBookmark)
         }
     ) {
-        self.defaults = defaults
+        self.defaultsBox = SendableUserDefaultsBox(defaults)
         self.saveSecurityScopedBookmarkData = saveSecurityScopedBookmarkData
         self.loadSecurityScopedBookmarkData = loadSecurityScopedBookmarkData
     }
 
     // MARK: - Key generators (per-book — no cross-book collisions)
 
-    private func progressKey(for folderKey: String) -> String {
+    nonisolated static func progressKey(for folderKey: String) -> String {
         "EchoAudiobooks.progress.\(folderKey)"
+    }
+    private func progressKey(for folderKey: String) -> String {
+        Self.progressKey(for: folderKey)
     }
     private func speedKey(for title: String) -> String { "EchoAudiobooks.speed.\(title)" }
     private func loopModeKey(for key: String) -> String { "EchoAudiobooks.loopMode.\(key)" }
@@ -183,15 +187,49 @@ struct Persistence {
 
     // MARK: - Book Progress
 
+    /// Builds a thread-safe progress writer closure suitable for off-main
+    /// execution in `ResumeCheckpointWriter`.
+    func makeProgressWriter() -> @Sendable (ResumeCheckpoint) -> Result<Void, Error> {
+        let box = defaultsBox
+        return { checkpoint in
+            Self.saveBookProgress(
+                defaultsBox: box,
+                folderKey: checkpoint.bookID,
+                trackId: checkpoint.trackID,
+                time: checkpoint.offset,
+                folderURL: checkpoint.folderURL)
+        }
+    }
+
+    @discardableResult
     func saveBookProgress(
         for folderKey: String, trackId: String, time: Double, folderURL: URL? = nil
-    ) {
-        let item: [String: Any] = ["trackId": trackId, "time": time]
-        defaults.set(item, forKey: progressKey(for: folderKey))
+    ) -> Result<Void, Error> {
+        Self.saveBookProgress(
+            defaultsBox: defaultsBox,
+            folderKey: folderKey,
+            trackId: trackId,
+            time: time,
+            folderURL: folderURL)
+    }
+
+    private nonisolated static func saveBookProgress(
+        defaultsBox: SendableUserDefaultsBox,
+        folderKey: String,
+        trackId: String,
+        time: Double,
+        folderURL: URL?
+    ) -> Result<Void, Error> {
         if let url = folderURL {
-            PlaylistManifestService.updatePlaybackState(
+            let manifestResult = PlaylistManifestService.updatePlaybackState(
                 folderURL: url, lastTrackId: trackId, lastPosition: time)
+            if case .failure(let error) = manifestResult {
+                return .failure(error)
+            }
         }
+        let item: [String: Any] = ["trackId": trackId, "time": time]
+        defaultsBox.defaults.set(item, forKey: progressKey(for: folderKey))
+        return .success(())
     }
 
     func getBookProgress(for folderKey: String, folderURL: URL? = nil) -> (
@@ -454,5 +492,15 @@ struct Persistence {
             let data = try? Data(contentsOf: sidecar)
         else { return nil }
         return try? JSONDecoder().decode([Bookmark].self, from: data)
+    }
+}
+
+/// Thread-safe `UserDefaults` reference wrapper for off-main checkpoint writes.
+/// Apple documents `UserDefaults` as thread-safe across queues.
+private nonisolated final class SendableUserDefaultsBox: @unchecked Sendable {
+    let defaults: UserDefaults
+
+    init(_ defaults: UserDefaults) {
+        self.defaults = defaults
     }
 }

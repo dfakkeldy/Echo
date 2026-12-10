@@ -26,6 +26,8 @@ final class ChapterLoadingCoordinator {
     @ObservationIgnored var onSyncToWatch: (() -> Void)?
     @ObservationIgnored var onUpdateProgress: (() -> Void)?
     @ObservationIgnored var onComputeWordClouds: (() -> Void)?
+    /// Called when the resolved chapter index transitions to a new chapter.
+    @ObservationIgnored var onChapterChanged: ((Int) -> Void)?
     /// Called after duration is loaded and state is updated. The callback
     /// receives the duration in seconds and should handle deep-link seeks
     /// or saved-progress restoration.
@@ -209,6 +211,7 @@ final class ChapterLoadingCoordinator {
                 }
                 onUpdateNowPlayingInfo?(!(isPlayingProvider?() ?? false))
                 onSyncToWatch?()
+                onChapterChanged?(idx)
             }
         }
     }

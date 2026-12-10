@@ -279,6 +279,7 @@ final class PlaybackState {
 
     var isPlaying: Bool = false
     var playbackError: PlaybackErrorNotice? = nil
+    var resumeCheckpointError: String? = nil
     var currentTitle: String = String(localized: "No track selected")
     var currentSubtitle: String = ""
 
