@@ -4,6 +4,13 @@ All notable changes to Echo: Audiobook Study Player.
 
 ## [Unreleased]
 
+- Playback progress on iPhone and iPad now checkpoints periodically (every 15
+  seconds of wall or listening time, after seeks longer than 5 seconds, and on
+  chapter, track, pause, interruption, audio-route, background, or book
+  changes) through a serialized manifest writer. If saving progress fails
+  three times in a row, Now Playing shows a retryable error banner until a
+  save succeeds.
+
 - Standalone audio files picked outside a library folder now stay playable
   from Library after you switch books or relaunch. Older books that still
   cannot be opened show a permission alert asking you to pick the file or
