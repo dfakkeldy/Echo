@@ -41,9 +41,11 @@ struct MacImportParityTests {
         #expect(
             src.contains("TextAutoImportScanner.importTextFile")
                 && src.contains(
-                    "EPUBImportCoordinator.importEPUB(from: documentURL, to: documentURL, databaseService: dbService, chapters: [], duration: nil)"
-                ),
-            "The PDF branch must sit alongside the existing text and EPUB import branches, not replace them."
+                    "EPUBAutoImportScanner.importEPUBFileOutcome(epubURL: documentURL, audiobookID: audiobookID, databaseService: dbService, chapters: [], duration: nil, force: true)"
+                )
+                && !src.contains(
+                    "EPUBImportCoordinator.importEPUB(from: documentURL, to: documentURL"),
+            "The PDF branch must sit alongside the existing text and direct EPUB scanner branches without running folder-level coordinator import on a single document."
         )
     }
 

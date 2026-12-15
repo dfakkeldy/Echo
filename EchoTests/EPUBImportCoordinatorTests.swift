@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import Testing
+
 import Foundation
 import GRDB
+import Testing
+
 @testable import Echo
 
 private final class EPUBCoordinatorFixtureLocator {}
@@ -287,6 +289,161 @@ struct EPUBImportCoordinatorTests {
             Issue.record("Expected sourceUnavailable, got \(error).")
         }
     }
+
+    @Test("EPUB folder import preserves sibling EPUB and PDF files")
+    func epubImportPreservesSiblingEPUBAndPDFDocuments() async throws {
+        let fixtureURL = try #require(
+            Bundle(for: EPUBCoordinatorFixtureLocator.self)
+                .url(forResource: "minimal-book", withExtension: "epub"),
+            "minimal-book.epub is missing from the EchoTests bundle resources"
+        )
+
+        let db = try DatabaseService(inMemory: ())
+        let bookFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-siblings-book-\(UUID().uuidString)", isDirectory: true)
+        let sourceFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-siblings-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bookFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: bookFolder)
+            try? FileManager.default.removeItem(at: sourceFolder)
+        }
+
+        let siblingEPUB = bookFolder.appendingPathComponent("SiblingBook.epub")
+        let siblingPDF = bookFolder.appendingPathComponent("CompanionNotes.pdf")
+        let orphanedStage = bookFolder.appendingPathComponent("old.echo-import-stale.epub")
+        try FileManager.default.copyItem(at: fixtureURL, to: siblingEPUB)
+        let generatedPDF = try TestPDFFixture.singleChapter(in: sourceFolder)
+        try FileManager.default.moveItem(at: generatedPDF, to: siblingPDF)
+        try Data("stale-stage".utf8).write(to: orphanedStage)
+
+        let incomingEPUB = sourceFolder.appendingPathComponent("NewBook.epub")
+        try FileManager.default.copyItem(at: fixtureURL, to: incomingEPUB)
+
+        let audiobookID = bookFolder.absoluteString
+        try db.write { conn in
+            try conn.execute(
+                sql: "INSERT INTO audiobook (id, title, duration) VALUES (?, 'Book', 600)",
+                arguments: [audiobookID]
+            )
+        }
+
+        let result = try await EPUBImportCoordinator.importEPUB(
+            from: incomingEPUB,
+            to: bookFolder,
+            databaseService: db,
+            chapters: [],
+            duration: 600,
+            audiobookID: audiobookID
+        )
+
+        #expect(result.destinationURL == bookFolder.appendingPathComponent("NewBook.epub"))
+        #expect(FileManager.default.fileExists(atPath: result.destinationURL.path))
+        #expect(FileManager.default.fileExists(atPath: siblingEPUB.path))
+        #expect(FileManager.default.fileExists(atPath: siblingPDF.path))
+        #expect(!FileManager.default.fileExists(atPath: orphanedStage.path))
+    }
+
+    @Test("In-place EPUB import in a shared folder preserves sibling EPUB and PDF files")
+    func inPlaceEPUBImportInSharedFolderPreservesSiblingDocuments() async throws {
+        let fixtureURL = try #require(
+            Bundle(for: EPUBCoordinatorFixtureLocator.self)
+                .url(forResource: "minimal-book", withExtension: "epub"),
+            "minimal-book.epub is missing from the EchoTests bundle resources"
+        )
+
+        let db = try DatabaseService(inMemory: ())
+        let sharedDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-inplace-shared-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sharedDir) }
+
+        let docA = sharedDir.appendingPathComponent("A.epub")
+        let docB = sharedDir.appendingPathComponent("B.epub")
+        let docC = sharedDir.appendingPathComponent("C.pdf")
+        try FileManager.default.copyItem(at: fixtureURL, to: docA)
+        try FileManager.default.copyItem(at: fixtureURL, to: docB)
+        let generatedPDF = try TestPDFFixture.singleChapter(in: sharedDir)
+        try FileManager.default.moveItem(at: generatedPDF, to: docC)
+
+        let audiobookID = docA.absoluteString
+        try db.write { conn in
+            try conn.execute(
+                sql: "INSERT INTO audiobook (id, title, duration) VALUES (?, 'A', 0)",
+                arguments: [audiobookID]
+            )
+        }
+
+        let result = try await EPUBImportCoordinator.importEPUB(
+            from: docA,
+            to: docA,
+            databaseService: db,
+            chapters: [],
+            duration: nil
+        )
+
+        #expect(!result.copiedFile)
+        #expect(FileManager.default.fileExists(atPath: docA.path))
+        #expect(FileManager.default.fileExists(atPath: docB.path))
+        #expect(FileManager.default.fileExists(atPath: docC.path))
+    }
+
+    @Test("Same-name EPUB import replaces only the matching destination and preserves siblings")
+    func sameNameEPUBImportReplacesOnlyMatchingDestinationAndPreservesSiblings() async throws {
+        let fixtureURL = try #require(
+            Bundle(for: EPUBCoordinatorFixtureLocator.self)
+                .url(forResource: "minimal-book", withExtension: "epub"),
+            "minimal-book.epub is missing from the EchoTests bundle resources"
+        )
+
+        let db = try DatabaseService(inMemory: ())
+        let bookFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-samename-book-\(UUID().uuidString)", isDirectory: true)
+        let sourceFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("epub-samename-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bookFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: bookFolder)
+            try? FileManager.default.removeItem(at: sourceFolder)
+        }
+
+        let existingSameName = bookFolder.appendingPathComponent("book.epub")
+        let oldPayload = Data("old-placeholder".utf8)
+        try oldPayload.write(to: existingSameName)
+        let siblingEPUB = bookFolder.appendingPathComponent("SiblingBook.epub")
+        try FileManager.default.copyItem(at: fixtureURL, to: siblingEPUB)
+        let siblingPDF = bookFolder.appendingPathComponent("Notes.pdf")
+        let generatedPDF = try TestPDFFixture.singleChapter(in: sourceFolder)
+        try FileManager.default.moveItem(at: generatedPDF, to: siblingPDF)
+
+        let incomingEPUB = sourceFolder.appendingPathComponent("book.epub")
+        try FileManager.default.copyItem(at: fixtureURL, to: incomingEPUB)
+        let expectedData = try Data(contentsOf: incomingEPUB)
+
+        let audiobookID = bookFolder.absoluteString
+        try db.write { conn in
+            try conn.execute(
+                sql: "INSERT INTO audiobook (id, title, duration) VALUES (?, 'Book', 600)",
+                arguments: [audiobookID]
+            )
+        }
+
+        let result = try await EPUBImportCoordinator.importEPUB(
+            from: incomingEPUB,
+            to: bookFolder,
+            databaseService: db,
+            chapters: [],
+            duration: 600,
+            audiobookID: audiobookID
+        )
+
+        #expect(result.destinationURL == existingSameName)
+        #expect(try Data(contentsOf: existingSameName) == expectedData)
+        #expect(FileManager.default.fileExists(atPath: siblingEPUB.path))
+        #expect(FileManager.default.fileExists(atPath: siblingPDF.path))
+    }
 }
 
 @MainActor
@@ -431,10 +588,122 @@ struct PDFImportCoordinatorTests {
 
         #expect(result.copiedFile)
         #expect(FileManager.default.fileExists(atPath: result.destinationURL.path))
-        #expect(!FileManager.default.fileExists(atPath: staleEPUBURL.path))
+        // Replacing blocks for this book must not delete sibling documents on disk.
+        #expect(FileManager.default.fileExists(atPath: staleEPUBURL.path))
 
         let blocks = try EPubBlockDAO(db: db.writer).visibleBlocks(for: audiobookID)
         #expect(blocks.isEmpty)
+    }
+
+    @Test("PDF folder import preserves sibling EPUB and PDF files")
+    func pdfImportPreservesSiblingEPUBAndPDFDocuments() async throws {
+        let fixtureURL = try #require(
+            Bundle(for: EPUBCoordinatorFixtureLocator.self)
+                .url(forResource: "minimal-book", withExtension: "epub"),
+            "minimal-book.epub is missing from the EchoTests bundle resources"
+        )
+
+        let db = try DatabaseService(inMemory: ())
+        let bookFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdf-siblings-book-\(UUID().uuidString)", isDirectory: true)
+        let sourceFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdf-siblings-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bookFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: bookFolder)
+            try? FileManager.default.removeItem(at: sourceFolder)
+        }
+
+        let siblingEPUB = bookFolder.appendingPathComponent("SiblingBook.epub")
+        let siblingPDF = bookFolder.appendingPathComponent("OldNotes.pdf")
+        try FileManager.default.copyItem(at: fixtureURL, to: siblingEPUB)
+        let existingPDF = try TestPDFFixture.singleChapter(in: bookFolder)
+        try FileManager.default.moveItem(at: existingPDF, to: siblingPDF)
+
+        let generatedIncoming = try TestPDFFixture.twoChapters(in: sourceFolder)
+        let incomingPDF = sourceFolder.appendingPathComponent("NewCompanion.pdf")
+        try FileManager.default.moveItem(at: generatedIncoming, to: incomingPDF)
+
+        let audiobookID = bookFolder.absoluteString
+        try db.write { connection in
+            try connection.execute(
+                sql: "INSERT INTO audiobook (id, title, duration) VALUES (?, 'PDFBook', 600)",
+                arguments: [audiobookID]
+            )
+        }
+
+        let result = try await PDFImportCoordinator.importPDF(
+            from: incomingPDF,
+            to: bookFolder,
+            databaseService: db,
+            chapters: [],
+            duration: 600,
+            audiobookID: audiobookID
+        )
+
+        #expect(result.destinationURL == bookFolder.appendingPathComponent("NewCompanion.pdf"))
+        #expect(FileManager.default.fileExists(atPath: result.destinationURL.path))
+        #expect(FileManager.default.fileExists(atPath: siblingEPUB.path))
+        #expect(FileManager.default.fileExists(atPath: siblingPDF.path))
+    }
+
+    @Test("Same-name PDF import replaces only the matching destination and preserves siblings")
+    func sameNamePDFImportReplacesOnlyMatchingDestinationAndPreservesSiblings() async throws {
+        let fixtureURL = try #require(
+            Bundle(for: EPUBCoordinatorFixtureLocator.self)
+                .url(forResource: "minimal-book", withExtension: "epub"),
+            "minimal-book.epub is missing from the EchoTests bundle resources"
+        )
+
+        let db = try DatabaseService(inMemory: ())
+        let bookFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdf-samename-book-\(UUID().uuidString)", isDirectory: true)
+        let sourceFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdf-samename-src-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: bookFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: bookFolder)
+            try? FileManager.default.removeItem(at: sourceFolder)
+        }
+
+        let existingSameName = bookFolder.appendingPathComponent("guide.pdf")
+        let oldPDF = try TestPDFFixture.blank(in: bookFolder)
+        try FileManager.default.moveItem(at: oldPDF, to: existingSameName)
+
+        let siblingEPUB = bookFolder.appendingPathComponent("SiblingBook.epub")
+        try FileManager.default.copyItem(at: fixtureURL, to: siblingEPUB)
+        let siblingPDF = bookFolder.appendingPathComponent("OldNotes.pdf")
+        let otherPDF = try TestPDFFixture.singleChapter(in: bookFolder)
+        try FileManager.default.moveItem(at: otherPDF, to: siblingPDF)
+
+        let incomingGenerated = try TestPDFFixture.twoChapters(in: sourceFolder)
+        let incomingPDF = sourceFolder.appendingPathComponent("guide.pdf")
+        try FileManager.default.moveItem(at: incomingGenerated, to: incomingPDF)
+        let expectedData = try Data(contentsOf: incomingPDF)
+
+        let audiobookID = bookFolder.absoluteString
+        try db.write { connection in
+            try connection.execute(
+                sql: "INSERT INTO audiobook (id, title, duration) VALUES (?, 'PDFBook', 600)",
+                arguments: [audiobookID]
+            )
+        }
+
+        let result = try await PDFImportCoordinator.importPDF(
+            from: incomingPDF,
+            to: bookFolder,
+            databaseService: db,
+            chapters: [],
+            duration: 600,
+            audiobookID: audiobookID
+        )
+
+        #expect(result.destinationURL == existingSameName)
+        #expect(try Data(contentsOf: existingSameName) == expectedData)
+        #expect(FileManager.default.fileExists(atPath: siblingEPUB.path))
+        #expect(FileManager.default.fileExists(atPath: siblingPDF.path))
     }
 }
 
@@ -450,8 +719,9 @@ struct CompanionDocumentImportRequestTests {
         #expect {
             try CompanionDocumentImportRequest(url: url)
         } throws: { error in
-            guard case CompanionDocumentImportSelectionError.unsupportedFileType(let failedURL) =
-                error
+            guard
+                case CompanionDocumentImportSelectionError.unsupportedFileType(let failedURL) =
+                    error
             else {
                 return false
             }

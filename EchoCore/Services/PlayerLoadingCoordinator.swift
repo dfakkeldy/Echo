@@ -121,6 +121,7 @@ final class PlayerLoadingCoordinator {
         documentImportGeneration &+= 1
         let currentDocumentImportGeneration = documentImportGeneration
         clearBookAggregationState(state)
+        bookmarkStore.bookmarks = []
 
         // Start security-scoped access for the entire folder loading flow.
         // Must stay alive through async EPUB import, which runs after this method returns.
@@ -216,6 +217,16 @@ final class PlayerLoadingCoordinator {
             bookURL: canonicalBookURL, state: state, persistence: persistence,
             autoplay: autoplay, preferredTrackURL: trackSelection.preferredTrackURL)
 
+        if let db = databaseServiceProvider?() {
+            bookmarkStore.configureSQLPersistence(database: db)
+        }
+        // Restoring book state is independent of storing a picker permission.
+        // Library roots already provide permission and still need restoration.
+        // Run this before migrateManifestIfNeeded so a newly written manifest
+        // receives only the active book's bookmarks, never stale state from a
+        // previously loaded book.
+        onRestoreBookState?()
+
         // Migrate per-folder UserDefaults state into .echoplaylist.json if needed.
         migrateManifestIfNeeded(
             isDir: isDir || trackSelection.preferredTrackURL != nil,
@@ -223,12 +234,6 @@ final class PlayerLoadingCoordinator {
             state: state, persistence: persistence,
             bookmarkStore: bookmarkStore)
 
-        if let db = databaseServiceProvider?() {
-            bookmarkStore.configureSQLPersistence(database: db)
-        }
-        // Restoring book state is independent of storing a picker permission.
-        // Library roots already provide permission and still need restoration.
-        onRestoreBookState?()
         if persistBookmark {
             onPersistSelection?(url)
         }
@@ -721,9 +726,13 @@ final class PlayerLoadingCoordinator {
         guard isDir, !state.tracks.isEmpty else { return }
         let manifestURL = folderURL.appendingPathComponent(PlaylistManifestService.fileName)
         guard !FileManager.default.fileExists(atPath: manifestURL.path) else { return }
+        let folderKey = folderURL.absoluteString
+        let folderBookmarks = bookmarkStore.bookmarks.filter {
+            $0.folderKey == nil || $0.folderKey == folderKey
+        }
         let manifest = PlaylistManifestService.migrate(
             from: persistence, folderURL: folderURL, tracks: state.tracks,
-            bookmarks: bookmarkStore.bookmarks,
+            bookmarks: folderBookmarks,
             defaultSpeed: defaultPlaybackSpeedProvider?() ?? 1.25
         )
         PlaylistManifestService.write(manifest, to: folderURL)
@@ -840,7 +849,8 @@ final class PlayerLoadingCoordinator {
                 state.persistenceFolderURL, .trackChange)
         } else {
             persistence.saveBookProgress(
-                for: bookURL.absoluteString, trackId: state.tracks[state.currentIndex].id, time: time,
+                for: bookURL.absoluteString, trackId: state.tracks[state.currentIndex].id,
+                time: time,
                 folderURL: state.persistenceFolderURL)
         }
         onSavedPlaybackProgress?()

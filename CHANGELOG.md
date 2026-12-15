@@ -4,6 +4,14 @@ All notable changes to Echo: Audiobook Study Player.
 
 ## [Unreleased]
 
+- Opening a folder without an existing `.echoplaylist.json` after working in
+  another book now clears and restores bookmark state before writing the new
+  manifest, preventing stale bookmarks and notes from the previous book from
+  being saved into the newly opened folder.
+- Importing a companion EPUB or PDF into a book folder, or narrating an EPUB
+  from a shared folder in Mac Batch processing, no longer deletes sibling
+  `.epub` and `.pdf` files in that directory (#704).
+
 - Watch voice memos sent as files are now staged on iPhone before the
   WatchConnectivity callback returns, so a memo is no longer lost when the
   system deletes the delivered file. Staged captures wait for the library

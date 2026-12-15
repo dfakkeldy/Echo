@@ -609,9 +609,9 @@ struct PlayerModelTests {
     }
 
     @Test(
-        "PlayerModel importEPUB deletes other EPUBs and copies new one when imported from outside folder"
+        "PlayerModel importEPUB preserves sibling EPUBs and copies new one when imported from outside folder"
     )
-    func importEPUBDeletesOtherEPUBs() async throws {
+    func importEPUBPreservesOtherEPUBs() async throws {
         let model = PlayerModel()
         let db = try DatabaseService(inMemory: ())
         model.databaseService = db
@@ -640,7 +640,7 @@ struct PlayerModelTests {
             )
         }
 
-        // Create an existing epub in the folder (which should be deleted)
+        // Create a sibling epub in the folder (must be preserved on disk)
         let oldEpubURL = tmpDir.appendingPathComponent("old.epub")
         try Data("old epub content".utf8).write(to: oldEpubURL)
 
@@ -656,13 +656,13 @@ struct PlayerModelTests {
             to: tmpDir.appendingPathComponent("minimal-book.alignment.json")
         )
 
-        // Trigger importEPUB through the async path so cleanup has completed before assertions.
+        // Trigger importEPUB through the async path so finalization has completed before assertions.
         let result = try await model.importEPUBDocument(from: sourceEpubURL)
         let destinationURL = tmpDir.appendingPathComponent("minimal-book.epub")
         #expect(result.destinationURL == destinationURL)
 
-        // Verify old EPUB is deleted to ensure a single companion document
-        #expect(!FileManager.default.fileExists(atPath: oldEpubURL.path))
+        // Verify sibling EPUB is preserved on disk
+        #expect(FileManager.default.fileExists(atPath: oldEpubURL.path))
 
         // Verify new EPUB is copied into folder
         #expect(FileManager.default.fileExists(atPath: destinationURL.path))

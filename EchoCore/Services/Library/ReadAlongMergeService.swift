@@ -77,8 +77,7 @@ struct ReadAlongMergeService {
 
     /// Whether the audio book already has imported text blocks. When it does,
     /// the merge action must not be offered — the import coordinator runs
-    /// `force: true`, which would wipe the existing blocks and companion
-    /// documents.
+    /// `force: true`, which would replace the existing imported blocks.
     func hasReadAlongText(_ audiobookID: String) -> Bool {
         do {
             return try db.writer.read { connection in
