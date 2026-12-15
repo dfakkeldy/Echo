@@ -18,7 +18,6 @@ enum EPUBImportCoordinator {
     enum ImportError: LocalizedError {
         case sourceUnavailable(URL, underlying: Error?)
         case targetUnavailable(URL, underlying: Error?)
-        case folderCleanupFailed(URL, underlying: Error)
         case copyFailed(source: URL, destination: URL, underlying: Error)
         case databaseCleanupFailed(audiobookID: String, underlying: Error)
         case scannerFailed(URL, underlying: Error?)
@@ -36,8 +35,6 @@ enum EPUBImportCoordinator {
                     return "Could not access the book folder: \(underlying.localizedDescription)"
                 }
                 return "Could not access the book folder at \(url.lastPathComponent)."
-            case .folderCleanupFailed(_, let underlying):
-                return "Could not prepare the book folder: \(underlying.localizedDescription)"
             case .copyFailed(let source, _, let underlying):
                 return
                     "Could not copy \(source.lastPathComponent): \(underlying.localizedDescription)"
@@ -208,6 +205,10 @@ enum EPUBImportCoordinator {
         }
     }
 
+    /// Moves a staged copy to its final destination without deleting sibling
+    /// documents in the target folder. Only Echo-owned orphaned staging files
+    /// (`*.echo-import-*`) and an existing file with the exact destination name
+    /// are touched.
     private static func finalizeSuccessfulImport(
         importURL: URL,
         destinationURL: URL,
@@ -215,25 +216,22 @@ enum EPUBImportCoordinator {
         sourceURL: URL,
         shouldMoveStagedFile: Bool
     ) -> URL {
-        let exclusions = [
+        let excludedPaths: Set<String> = [
             sourceURL.resolvingSymlinksInPath().standardized.path,
             importURL.resolvingSymlinksInPath().standardized.path,
         ]
-        do {
-            try removeExistingCompanionDocuments(
-                in: targetFolder,
-                excluding: Set(exclusions),
-                sourceKind: "EPUB"
-            )
-        } catch {
-            logger.error(
-                "EPUB import succeeded, but stale companion cleanup failed: \(error.localizedDescription)"
-            )
-        }
+        removeOrphanedStagingFiles(in: targetFolder, excluding: excludedPaths)
 
         guard shouldMoveStagedFile else { return importURL }
 
         do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(
+                    destinationURL,
+                    withItemAt: importURL
+                )
+                return destinationURL
+            }
             try FileManager.default.moveItem(at: importURL, to: destinationURL)
             return destinationURL
         } catch {
@@ -242,27 +240,21 @@ enum EPUBImportCoordinator {
         }
     }
 
-    private static func removeExistingCompanionDocuments(
+    private static func removeOrphanedStagingFiles(
         in targetFolder: URL,
-        excluding excludedPaths: Set<String>,
-        sourceKind: String
-    ) throws {
-        do {
-            let files = try FileManager.default.contentsOfDirectory(atPath: targetFolder.path)
-            for file in files {
-                let lower = file.lowercased()
-                if lower.hasSuffix(".pdf") || lower.hasSuffix(".epub") {
-                    let fileURL = targetFolder.appendingPathComponent(file)
-                    let standardizedPath = fileURL.resolvingSymlinksInPath().standardized.path
-                    if !excludedPaths.contains(standardizedPath) {
-                        try FileManager.default.removeItem(at: fileURL)
-                    }
-                }
-            }
-        } catch {
-            logger.error(
-                "Failed to prepare folder for \(sourceKind) import: \(error.localizedDescription)")
-            throw ImportError.folderCleanupFailed(targetFolder, underlying: error)
+        excluding excludedPaths: Set<String>
+    ) {
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: targetFolder.path)
+        else { return }
+        for file in files {
+            let lower = file.lowercased()
+            guard lower.contains(".echo-import-"),
+                lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
+            else { continue }
+            let fileURL = targetFolder.appendingPathComponent(file)
+            let standardizedPath = fileURL.resolvingSymlinksInPath().standardized.path
+            guard !excludedPaths.contains(standardizedPath) else { continue }
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 }

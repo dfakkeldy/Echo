@@ -761,11 +761,11 @@ final class MacBatchProcessingService {
     }
 
     /// Imports a standalone document's blocks (no audio) under `audiobookID`,
-    /// reusing the same import paths as the align flow but with no audio
-    /// chapters/duration. An EPUB is imported in place (source == dest), so the
-    /// same-folder copy is skipped. Throws on import failure or if zero blocks
-    /// were persisted, so the runner marks the item `.failed` rather than
-    /// completing an empty book.
+    /// reusing the same auto-import scanners as the reader with no audio
+    /// chapters/duration. EPUBs, PDFs, and text files are imported in place
+    /// without folder-level companion operations. Throws on import failure or
+    /// if zero blocks were persisted, so the runner marks the item `.failed`
+    /// rather than completing an empty book.
     private func importDocumentOnly(
         documentURL: URL, audiobookID: String, dbService: DatabaseService
     ) async throws {
@@ -786,9 +786,10 @@ final class MacBatchProcessingService {
 
         // Import in place under the per-file `audiobookID`. Text files
         // (.md/.markdown/.txt/.text) are handled by `TextAutoImportScanner`,
-        // PDFs by `PDFAutoImportScanner`, and EPUBs by `EPUBImportCoordinator`
-        // (same-file copy skipped). All three key blocks off the file's own URL
-        // so multiple files in one folder don't collide on a shared parent-dir id.
+        // PDFs by `PDFAutoImportScanner`, and EPUBs by `EPUBAutoImportScanner`
+        // directly (without folder-level companion operations). All three key
+        // blocks off the file's own URL so multiple files in one folder don't
+        // collide on a shared parent-dir id.
         let ext = documentURL.pathExtension.lowercased()
         if ["md", "markdown", "txt", "text"].contains(ext) {
             _ = await TextAutoImportScanner.importTextFile(
@@ -809,12 +810,22 @@ final class MacBatchProcessingService {
                 throw BatchProcessingError.emptyImport(documentURL.lastPathComponent)
             }
         } else {
-            _ = try await EPUBImportCoordinator.importEPUB(
-                from: documentURL,
-                to: documentURL,
+            let outcome = await EPUBAutoImportScanner.importEPUBFileOutcome(
+                epubURL: documentURL,
+                audiobookID: audiobookID,
                 databaseService: dbService,
                 chapters: [],
-                duration: nil)
+                duration: nil,
+                force: true)
+            switch outcome {
+            case .imported, .alreadyImported:
+                break
+            case .deferred:
+                throw DatabaseWorkDeferred()
+            case .failed(let url, let underlying):
+                throw EPUBImportCoordinator.ImportError.scannerFailed(
+                    url, underlying: underlying)
+            }
         }
         let blockCount = (try? EPubBlockDAO(db: dbService.writer).count(for: audiobookID)) ?? 0
         guard blockCount > 0 else {
