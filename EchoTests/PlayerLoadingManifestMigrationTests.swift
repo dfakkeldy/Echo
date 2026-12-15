@@ -110,7 +110,7 @@ struct PlayerLoadingManifestMigrationTests {
         let existingBookmarkB = Bookmark(
             title: "Book B Bookmark",
             folderKey: bookBID,
-            trackId: trackB.absoluteString,
+            trackId: nil,
             timestamp: 1.5,
             note: "Note belonging to Book B"
         )
