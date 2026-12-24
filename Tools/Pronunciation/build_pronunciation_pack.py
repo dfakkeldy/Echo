@@ -348,18 +348,20 @@ def build_pack(
         )
     )
 
-    pronunciations_by_word: dict[str, list[Sequence[str]]] = {}
+    # Keep one pronunciation string per line until its word is converted.
+    # The expanded token lists would otherwise overlap the entire output pack.
+    pronunciations_by_word: dict[str, list[str]] = {}
     for line in lines:
         stripped = line.partition("#")[0].strip()
         if not stripped or stripped.startswith(";;;"):
             continue
-        fields = stripped.split()
+        fields = stripped.split(maxsplit=1)
         if len(fields) < 2:
             continue
         word = _normalize_word(fields[0])
         if word is None:
             continue
-        pronunciations_by_word.setdefault(word, []).append(fields[1:])
+        pronunciations_by_word.setdefault(word, []).append(fields[1])
 
     entries: dict[str, list[dict[str, Any]]] = {}
     existing_gold_count = 0
@@ -368,6 +370,7 @@ def build_pack(
     incompatible_count = 0
 
     for word in sorted(pronunciations_by_word):
+        pronunciations = pronunciations_by_word.pop(word)
         if word in gold_words:
             existing_gold_count += 1
             continue
@@ -376,9 +379,9 @@ def build_pack(
             continue
 
         compatible_ipa: set[str] = set()
-        for tokens in pronunciations_by_word[word]:
+        for pronunciation in pronunciations:
             try:
-                ipa = _convert_arpabet(tokens)
+                ipa = _convert_arpabet(pronunciation.split())
             except ValueError:
                 incompatible_count += 1
                 continue
